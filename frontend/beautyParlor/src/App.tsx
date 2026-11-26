@@ -32,6 +32,7 @@ const AdminInventory = lazy(() => import("./pages/AdminInventory"));
 const AdminClosures = lazy(() => import("./pages/AdminClosures"));
 const AdminReports = lazy(() => import("./pages/AdminReports"));
 const AdminTeam = lazy(() => import("./pages/AdminTeam"));
+const AdminShopSettings = lazy(() => import("./pages/AdminShopSettings"));
 
 import { useBbhEffects } from "./lib/bbhEffects";
 
@@ -92,6 +93,7 @@ function App() {
           <Route path="orders" element={<AdminOrders />} />
           <Route path="products" element={<AdminProducts />} />
           <Route path="team" element={<AdminTeam />} />
+          <Route path="shop-settings" element={<AdminShopSettings />} />
         </Route>
       </Route>
 

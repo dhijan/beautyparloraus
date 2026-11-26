@@ -97,6 +97,7 @@ export const CAN = {
   reports: ["owner", "manager"],
   orders: ["owner", "manager"],
   products: ["owner"],
+  shopSettings: ["owner"],
   team: ["owner"],
 } satisfies Record<string, AdminRole[]>;
 

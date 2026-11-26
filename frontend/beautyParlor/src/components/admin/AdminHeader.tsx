@@ -36,11 +36,15 @@ const pageInfo: Record<string, { title: string; subtitle: string }> = {
   },
   "/admin/orders": {
     title: "Shop orders",
-    subtitle: "Paid online orders, fulfilment status and customer emails.",
+    subtitle: "Payment status, fulfilment, refunds and customer emails.",
   },
   "/admin/products": {
     title: "Shop catalogue",
     subtitle: "Add, edit, and hide the products sold on the website.",
+  },
+  "/admin/shop-settings": {
+    title: "Shop settings",
+    subtitle: "Delivery fee, GST tax invoices and discount codes.",
   },
   "/admin/team": {
     title: "Team access",

@@ -15,6 +15,7 @@ export interface AdminProduct {
   desc: string;
   imageUrl?: string | null;
   paymentLink?: string | null;
+  inventoryItemId?: string | null;
   isActive: boolean;
 }
 
@@ -26,5 +27,6 @@ export interface AdminProductForm {
   desc: string;
   imageUrl: string;
   paymentLink: string;
+  inventoryItemId: string;
   isActive: boolean;
 }

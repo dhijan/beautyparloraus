@@ -24,6 +24,7 @@ const studioLinks: { label: string; path: string; icon: string; area: Area }[] =
 const adminLinks: { label: string; path: string; icon: string; area: Area }[] = [
   { label: "Shop orders", path: "/admin/orders", icon: "fa-solid fa-box", area: "orders" },
   { label: "Shop catalogue", path: "/admin/products", icon: "fa-solid fa-bag-shopping", area: "products" },
+  { label: "Shop settings", path: "/admin/shop-settings", icon: "fa-solid fa-sliders", area: "shopSettings" },
   { label: "Team access", path: "/admin/team", icon: "fa-solid fa-user-shield", area: "team" },
 ];
 

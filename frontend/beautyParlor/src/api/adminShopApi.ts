@@ -58,3 +58,90 @@ export function deleteProduct(id: number) {
     method: "DELETE",
   });
 }
+
+/* Store settings, discount codes and refunds (owners). */
+
+export interface ShopSettings {
+  deliveryEnabled: boolean;
+  deliveryFee: number;
+  freeDeliveryOver: number | null;
+  dispatchStudio: string;
+  gstEnabled: boolean;
+  businessName: string;
+  abn: string;
+  businessAddress: string;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface DiscountCode {
+  id: number;
+  code: string;
+  description: string;
+  kind: "percent" | "fixed";
+  amount: number;
+  minSubtotal: number;
+  maxRedemptions: number | null;
+  redemptions: number;
+  startsOn: string | null;
+  endsOn: string | null;
+  isActive: boolean;
+}
+
+export interface StockItemOption {
+  id: string;
+  name: string;
+  sku: string;
+  cat: string;
+  onHand: number;
+}
+
+export function getShopSettings() {
+  return request<ShopSettings>("/shop/admin/settings");
+}
+
+export function saveShopSettings(body: Partial<Omit<ShopSettings, "updatedAt" | "updatedBy">>) {
+  return request<ShopSettings>("/shop/admin/settings", {
+    method: "PATCH",
+    body: JSON.stringify(body),
+  });
+}
+
+export function getDiscountCodes() {
+  return request<DiscountCode[]>("/shop/admin/discounts");
+}
+
+export function createDiscountCode(body: {
+  code: string;
+  description: string;
+  kind: "percent" | "fixed";
+  amount: number;
+  minSubtotal: number | "";
+  maxRedemptions: number | "";
+  startsOn: string;
+  endsOn: string;
+}) {
+  return request<DiscountCode>("/shop/admin/discounts", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export function setDiscountActive(id: number, isActive: boolean) {
+  return request<DiscountCode>(`/shop/admin/discounts/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify({ isActive }),
+  });
+}
+
+export function getStockItemOptions() {
+  return request<StockItemOption[]>("/shop/admin/stock-items");
+}
+
+/** Refunds through Stripe. Leave `amount` out for the full remaining amount. */
+export function refundOrder(id: number, amount?: number) {
+  return request<{ order: AdminOrder }>(`/orders/admin/${id}/refund`, {
+    method: "POST",
+    body: JSON.stringify(amount === undefined ? {} : { amount }),
+  });
+}

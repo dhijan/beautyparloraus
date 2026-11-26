@@ -1,17 +1,28 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
-import { getCheckoutConfig, startCheckout } from "../api/shopApi";
-import type { CheckoutConfig } from "../api/shopApi";
+import { getCheckoutConfig, getQuote, startCheckout } from "../api/shopApi";
+import type { CheckoutConfig, CheckoutQuote } from "../api/shopApi";
 import { MAX_QTY, useCart } from "../lib/cart";
 import { money } from "../lib/booking";
 
-/** Slide-over cart with pick-up / delivery choice and Stripe checkout. */
+/**
+ * Slide-over cart: pick-up or delivery, discount code, and the server's
+ * figures for subtotal, discount, delivery, GST and total before Stripe.
+ */
 function CartDrawer() {
-  const { lines, count, subtotal, open, setOpen, setQty, remove } = useCart();
+  const { lines, count, subtotal, open, setOpen, setQty, remove, checkoutKey } = useCart();
 
   const [config, setConfig] = useState<CheckoutConfig | null>(null);
   const [fulfilment, setFulfilment] = useState<"pickup" | "delivery">("pickup");
   const [pickupStudio, setPickupStudio] = useState("");
+  const [codeInput, setCodeInput] = useState("");
+  const [appliedCode, setAppliedCode] = useState("");
+  const [codeError, setCodeError] = useState("");
+  const [quoteState, setQuoteState] = useState<{ key: string; quote: CheckoutQuote | null; error: string }>({
+    key: "",
+    quote: null,
+    error: "",
+  });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -34,10 +45,60 @@ function CartDrawer() {
     };
   }, [open, setOpen]);
 
+  const request = useMemo(
+    () => ({
+      items: lines.map((l) => ({ id: l.id, qty: l.qty })),
+      fulfilment,
+      pickupStudio: fulfilment === "pickup" ? pickupStudio || undefined : undefined,
+      discountCode: appliedCode || undefined,
+    }),
+    [lines, fulfilment, pickupStudio, appliedCode]
+  );
+  const requestKey = JSON.stringify(request);
+
+  // Ask the server for the real figures whenever the cart or choices change.
+  // Pick-up needs a studio before it can be priced.
+  const canQuote =
+    open && lines.length > 0 && (fulfilment === "delivery" || Boolean(pickupStudio));
+
+  useEffect(() => {
+    if (!canQuote) return;
+    let live = true;
+    const timer = window.setTimeout(() => {
+      getQuote(request)
+        .then((quote) => live && setQuoteState({ key: requestKey, quote, error: "" }))
+        .catch((e: Error) => {
+          if (!live) return;
+          // A bad code is shown next to the code box and dropped, so the rest
+          // of the cart still prices.
+          if (appliedCode && /code/i.test(e.message)) {
+            setCodeError(e.message);
+            setAppliedCode("");
+            return;
+          }
+          setQuoteState({ key: requestKey, quote: null, error: e.message });
+        });
+    }, 250);
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+    };
+    // request is captured through requestKey.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canQuote, requestKey]);
+
   if (!open) return null;
 
-  const deliveryFee = fulfilment === "delivery" ? config?.deliveryFee ?? 0 : 0;
-  const canDeliver = config?.deliveryFee !== null && config?.deliveryFee !== undefined;
+  const quote = quoteState.key === requestKey ? quoteState.quote : null;
+  const quoteError = quoteState.key === requestKey ? quoteState.error : "";
+  const pricing = canQuote && !quote && !quoteError;
+  const canDeliver = Boolean(config?.deliveryEnabled);
+
+  function applyCode(event: React.FormEvent) {
+    event.preventDefault();
+    setCodeError("");
+    setAppliedCode(codeInput.trim().toUpperCase());
+  }
 
   async function checkout() {
     setError("");
@@ -50,11 +111,7 @@ function CartDrawer() {
     setBusy(true);
 
     try {
-      const { url } = await startCheckout({
-        items: lines.map((l) => ({ id: l.id, qty: l.qty })),
-        fulfilment,
-        pickupStudio: fulfilment === "pickup" ? pickupStudio : undefined,
-      });
+      const { url } = await startCheckout({ ...request, checkoutKey });
       // The cart is cleared on the success page, so a cancelled payment
       // brings the customer back to the same cart.
       window.location.assign(url);
@@ -105,7 +162,7 @@ function CartDrawer() {
                     <span aria-live="polite">{line.qty}</span>
                     <button
                       onClick={() => setQty(line.id, line.qty + 1)}
-                      disabled={line.qty >= MAX_QTY}
+                      disabled={line.qty >= (config?.maxQty ?? MAX_QTY)}
                       aria-label="One more"
                     >
                       +
@@ -161,38 +218,109 @@ function CartDrawer() {
                     checked={fulfilment === "delivery"}
                     onChange={() => setFulfilment("delivery")}
                   />
-                  Delivery in Australia ({money(config?.deliveryFee ?? 0)})
+                  Delivery in Australia ({money(config?.deliveryFee ?? 0)}
+                  {config?.freeDeliveryOver !== null && config?.freeDeliveryOver !== undefined
+                    ? `, free over ${money(config.freeDeliveryOver)}`
+                    : ""}
+                  )
                 </label>
               )}
             </fieldset>
 
-            <dl className="bbh-cart-totals">
+            <form className="bbh-cart-code" onSubmit={applyCode}>
+              <label className="bbh-meta" htmlFor="bbh-discount">
+                Discount code
+              </label>
+              <div className="row">
+                <input
+                  id="bbh-discount"
+                  value={codeInput}
+                  onChange={(e) => {
+                    setCodeInput(e.target.value);
+                    setCodeError("");
+                  }}
+                  autoComplete="off"
+                  autoCapitalize="characters"
+                  maxLength={40}
+                  placeholder="Enter code"
+                />
+                {appliedCode ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAppliedCode("");
+                      setCodeInput("");
+                    }}
+                  >
+                    Remove
+                  </button>
+                ) : (
+                  <button type="submit" disabled={!codeInput.trim()}>
+                    Apply
+                  </button>
+                )}
+              </div>
+              {codeError && (
+                <p className="bbh-cart-code-error" role="alert">
+                  {codeError}
+                </p>
+              )}
+              {appliedCode && quote?.discountCode && (
+                <p className="bbh-meta" role="status">
+                  {quote.discountLabel} applied
+                </p>
+              )}
+            </form>
+
+            <dl className="bbh-cart-totals" aria-live="polite">
               <div>
                 <dt>Subtotal</dt>
-                <dd>{money(subtotal)}</dd>
+                <dd>{money(quote ? quote.subtotal : subtotal)}</dd>
               </div>
-              {fulfilment === "delivery" && (
+              {quote && quote.discount > 0 && (
                 <div>
-                  <dt>Delivery</dt>
-                  <dd>{money(deliveryFee)}</dd>
+                  <dt>Discount{quote.discountCode ? ` (${quote.discountCode})` : ""}</dt>
+                  <dd>−{money(quote.discount)}</dd>
                 </div>
               )}
+              <div>
+                <dt>{fulfilment === "delivery" ? "Delivery" : "Studio pick-up"}</dt>
+                <dd>
+                  {fulfilment === "pickup"
+                    ? "Free"
+                    : quote
+                      ? quote.delivery > 0
+                        ? money(quote.delivery)
+                        : "Free"
+                      : "—"}
+                </dd>
+              </div>
               <div className="grand">
                 <dt>Total (AUD)</dt>
-                <dd>{money(subtotal + deliveryFee)}</dd>
+                <dd>{quote ? money(quote.total) : pricing ? "…" : "—"}</dd>
               </div>
+              {quote?.gstRegistered && (
+                <div className="bbh-meta">
+                  <dt>Includes GST of</dt>
+                  <dd>{money(quote.gstIncluded)}</dd>
+                </div>
+              )}
             </dl>
 
+            {fulfilment === "pickup" && !pickupStudio && (
+              <p className="bbh-note">Choose a pick-up studio to see your total.</p>
+            )}
+
             <p className="bbh-note">
-              Prices are confirmed at checkout. Payment is processed securely by
-              Stripe — we never see your card details.
+              Pay securely on Stripe by card, Apple Pay, Google Pay or Afterpay
+              where available. We never see your card details.
             </p>
           </>
         )}
 
-        {error && (
+        {(error || quoteError) && (
           <p className="bbh-bk-warn" role="alert">
-            {error}
+            {error || quoteError}
           </p>
         )}
 
@@ -200,14 +328,16 @@ function CartDrawer() {
           <button
             className="bbh-btn"
             onClick={checkout}
-            disabled={busy || !config?.enabled}
+            disabled={busy || !config?.enabled || !quote}
             style={{ width: "100%", justifyContent: "center" }}
           >
             {busy
               ? "Opening secure checkout…"
               : config && !config.enabled
                 ? "Online checkout unavailable"
-                : "Checkout"}
+                : quote
+                  ? `Pay ${money(quote.total)}`
+                  : "Checkout"}
           </button>
         )}
       </aside>

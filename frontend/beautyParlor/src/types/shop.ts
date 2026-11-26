@@ -15,4 +15,6 @@ export interface ShopProduct {
   desc: string;
   imageUrl?: string | null;
   paymentLink?: string | null;
+  /** Units on hand across studios; null when not linked to a stock line. */
+  stock?: number | null;
 }

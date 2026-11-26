@@ -211,3 +211,75 @@ CREATE TABLE IF NOT EXISTS newsletter_signups (
   source VARCHAR(40) NOT NULL DEFAULT 'discount_popup',
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+-- ---------------------------------------------------------------------------
+-- Online store: settings, discounts, payment state, stock link.
+-- ---------------------------------------------------------------------------
+
+-- One row of owner-editable store settings (id is always 1).
+CREATE TABLE IF NOT EXISTS shop_settings (
+  id INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+  delivery_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  delivery_fee NUMERIC(10, 2) NOT NULL DEFAULT 0 CHECK (delivery_fee >= 0),
+  -- Orders at or above this goods value ship free; NULL = never free.
+  free_delivery_over NUMERIC(10, 2) CHECK (free_delivery_over IS NULL OR free_delivery_over >= 0),
+  -- Studio whose shelf supplies delivered orders.
+  dispatch_studio VARCHAR(8) NOT NULL DEFAULT 'R',
+  -- GST: prices are entered GST-inclusive. When enabled, orders record the
+  -- GST component and receipts are issued as tax invoices.
+  gst_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  business_name VARCHAR(160) NOT NULL DEFAULT 'Brow Beauty Hub',
+  abn VARCHAR(14) NOT NULL DEFAULT '',
+  business_address TEXT NOT NULL DEFAULT '',
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_by VARCHAR(80) NOT NULL DEFAULT ''
+);
+INSERT INTO shop_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS discount_codes (
+  id SERIAL PRIMARY KEY,
+  code VARCHAR(40) NOT NULL UNIQUE,
+  description VARCHAR(160) NOT NULL DEFAULT '',
+  kind VARCHAR(10) NOT NULL CHECK (kind IN ('percent', 'fixed')),
+  -- Percent (1-100) or dollars off, depending on kind.
+  amount NUMERIC(10, 2) NOT NULL CHECK (amount > 0),
+  min_subtotal NUMERIC(10, 2) NOT NULL DEFAULT 0,
+  max_redemptions INTEGER CHECK (max_redemptions IS NULL OR max_redemptions > 0),
+  redemptions INTEGER NOT NULL DEFAULT 0,
+  starts_on DATE,
+  ends_on DATE,
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  created_by VARCHAR(80) NOT NULL DEFAULT '',
+  CONSTRAINT discount_percent_range CHECK (kind <> 'percent' OR amount <= 100)
+);
+
+-- Orders: discount, GST, payment state, duplicate-submit guard, stock.
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS discount_code VARCHAR(40);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS discount_amount NUMERIC(10, 2) NOT NULL DEFAULT 0;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS gst_amount NUMERIC(10, 2) NOT NULL DEFAULT 0;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS gst_registered BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_status VARCHAR(20) NOT NULL DEFAULT 'unpaid';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS amount_refunded NUMERIC(10, 2) NOT NULL DEFAULT 0;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS checkout_key VARCHAR(64);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS checkout_fingerprint VARCHAR(64);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS checkout_url TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS stock_deducted_at TIMESTAMP;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS stock_shortfall JSONB;
+CREATE INDEX IF NOT EXISTS orders_checkout_key_idx ON orders (checkout_key);
+CREATE INDEX IF NOT EXISTS orders_payment_intent_idx ON orders (stripe_payment_intent);
+
+-- Orders paid before payment_status existed.
+UPDATE orders SET payment_status = 'paid'
+WHERE payment_status = 'unpaid' AND paid_at IS NOT NULL;
+
+-- Which stock line a shop product draws from (optional).
+ALTER TABLE products ADD COLUMN IF NOT EXISTS inventory_item_id VARCHAR(12)
+  REFERENCES inventory_items (id) ON DELETE SET NULL;
+
+-- Stripe event ids already processed, so a redelivered event is a no-op.
+CREATE TABLE IF NOT EXISTS stripe_events (
+  id VARCHAR(80) PRIMARY KEY,
+  type VARCHAR(80) NOT NULL,
+  processed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);

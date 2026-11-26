@@ -102,7 +102,7 @@ Not verified: real Stripe Checkout pages, because no test keys were available, a
 1. **Opening hours disagree.** The booking flow says "Mon–Fri from 9:30, Thu to 9pm, Sat 9–5, Sun 10–5" (`backend/src/db/salon-data.js`). The Locations page says "Mon–Sat 9am–7pm, Sun 10am–5pm" (`frontend/beautyParlor/src/data/pageData.ts`). Bookable times come from each therapist's roster, not either text.
 2. **GST.** Prices are charged as listed and GST is not separated out. If the business is registered, decide whether prices include GST and whether tax invoices should show it. Stripe Tax can then be enabled.
 3. **Reschedule cutoff.** The default is 24 hours, matching the existing site copy. Change `BOOKING_CHANGE_CUTOFF_HOURS` if the policy differs.
-4. **Delivery.** Delivery is off until `SHOP_DELIVERY_FEE` is set. Pick-up from any studio is free.
+4. **Delivery.** Delivery is off until the owner sets a fee in Shop settings. Pick-up from any studio is free.
 5. **Discount codes.** Sign-ups are saved at `GET /api/signups` for owners, but codes are not generated or emailed automatically, and checkout has no discount field yet.
 6. **Deposit refunds.** Cancelling outside the cutoff does not refund automatically. Refund in the Stripe dashboard.
 7. **Sample data.** The seeded roster and stock levels are examples. Replace them, or start production with `SEED_SALON_DATA=false`.

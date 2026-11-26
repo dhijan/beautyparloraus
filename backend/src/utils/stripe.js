@@ -17,6 +17,15 @@ function getStripe() {
   } else if (!isProduction && !/^(sk|rk)_test_/.test(key)) {
     console.error("[stripe] Ignoring a non-test Stripe key outside production.");
     client = null;
+  } else if (!isProduction && process.env.STRIPE_MOCK_URL) {
+    // Automated tests only: Stripe's official mock server (stripe/stripe-mock),
+    // which validates every request against Stripe's API definition.
+    const mock = new URL(process.env.STRIPE_MOCK_URL);
+    client = require("stripe")(key, {
+      host: mock.hostname,
+      port: Number(mock.port),
+      protocol: mock.protocol.replace(":", ""),
+    });
   } else {
     client = require("stripe")(key);
   }

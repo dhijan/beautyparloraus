@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 
-import { getOrders, notifyOrder, setOrderStatus } from "../api/adminShopApi";
+import { getOrders, notifyOrder, refundOrder, setOrderStatus } from "../api/adminShopApi";
+import { getAdminSession } from "../api/adminAuthApi";
 import type { AdminOrder } from "../types/adminOrder";
 import { dLabel, money } from "../lib/booking";
 
 // Statuses staff can set on a paid order.
-const STATUSES = ["confirmed", "processing", "ready", "completed", "cancelled", "refunded"];
+// Fulfilment statuses staff set. Payment states come from Stripe.
+const STATUSES = ["confirmed", "processing", "ready", "completed", "cancelled"];
 
 const STATUS_LABEL: Record<string, string> = {
   awaiting_payment: "awaiting payment",
@@ -17,6 +19,7 @@ const STATUS_LABEL: Record<string, string> = {
   completed: "completed",
   cancelled: "cancelled",
   refunded: "refunded",
+  payment_failed: "payment failed",
   pending: "pending",
 };
 
@@ -25,7 +28,23 @@ const STATUS_LABEL: Record<string, string> = {
 const OPEN = ["pending", "confirmed", "processing", "ready", "payment_review"];
 
 // Checkouts that never completed. Shown separately and never counted as sales.
-const UNPAID = ["awaiting_payment", "expired"];
+const UNPAID = ["awaiting_payment", "expired", "payment_failed"];
+
+const PAYMENT_LABEL: Record<string, string> = {
+  unpaid: "Not paid",
+  paid: "Paid",
+  failed: "Payment failed",
+  partially_refunded: "Partly refunded",
+  refunded: "Refunded",
+};
+
+const PAYMENT_TONE: Record<string, string> = {
+  unpaid: "pending",
+  paid: "confirmed",
+  failed: "cancelled",
+  partially_refunded: "pending",
+  refunded: "cancelled",
+};
 
 function AdminOrders() {
   const [orders, setOrders] = useState<AdminOrder[]>([]);
@@ -82,9 +101,13 @@ function AdminOrders() {
   }, [orders, tab, query]);
 
   const openCount = orders.filter((o) => OPEN.includes(o.status)).length;
+  // Money actually kept: paid orders less anything refunded.
   const revenue = orders
-    .filter((o) => !UNPAID.includes(o.status) && !["cancelled", "refunded"].includes(o.status))
-    .reduce((sum, o) => sum + o.total, 0);
+    .filter((o) => ["paid", "partially_refunded"].includes(o.paymentStatus))
+    .reduce((sum, o) => sum + o.total - o.amountRefunded, 0);
+  const isOwner = getAdminSession()?.role === "owner";
+  const [refundFor, setRefundFor] = useState<number | null>(null);
+  const [refundAmount, setRefundAmount] = useState("");
   const paidCount = orders.filter((o) => !UNPAID.includes(o.status)).length;
 
   async function changeStatus(id: number, status: string) {
@@ -95,6 +118,31 @@ function AdminOrders() {
       setNotice(`Order updated to ${STATUS_LABEL[status] || status}. Use "Email guest" to let them know.`);
       setOrders((prev) => prev.map((o) => (o.id === id ? { ...o, status } : o)));
       setError("");
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function refund(order: AdminOrder) {
+    const remaining = Math.round((order.total - order.amountRefunded) * 100) / 100;
+    const amount = refundAmount.trim() === "" ? undefined : Number(refundAmount);
+    if (amount !== undefined && (!Number.isFinite(amount) || amount <= 0 || amount > remaining)) {
+      setError(`Enter a refund between $0.01 and ${money(remaining)}, or leave it empty for the full amount.`);
+      return;
+    }
+
+    setBusyId(order.id);
+    try {
+      const { order: updated } = await refundOrder(order.id, amount);
+      setOrders((prev) => prev.map((o) => (o.id === order.id ? { ...o, ...updated } : o)));
+      setRefundFor(null);
+      setRefundAmount("");
+      setError("");
+      setNotice(
+        `Refunded ${money(amount ?? remaining)} on ${order.orderNumber} through Stripe. The customer has been emailed. Stock is not returned automatically — adjust it in Inventory if the items came back.`
+      );
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -148,7 +196,7 @@ function AdminOrders() {
           {
             label: "Order value",
             value: money(revenue),
-            sub: "AUD, excludes cancelled and refunded",
+            sub: "AUD paid, less refunds",
           },
         ].map((k) => (
           <div className="studio-kpi" key={k.label}>
@@ -250,8 +298,104 @@ function AdminOrders() {
                         ))}
                       </div>
 
-                      {o.deliveryFee > 0 && (
-                        <p className="studio-muted">Delivery {money(o.deliveryFee)}</p>
+                      <dl className="studio-rows" style={{ marginTop: 12 }}>
+                        <div>
+                          <dt>Subtotal</dt>
+                          <dd>{money(o.subtotal)}</dd>
+                        </div>
+                        {o.discountAmount > 0 && (
+                          <div>
+                            <dt>Discount{o.discountCode ? ` (${o.discountCode})` : ""}</dt>
+                            <dd>−{money(o.discountAmount)}</dd>
+                          </div>
+                        )}
+                        <div>
+                          <dt>{o.fulfilment === "pickup" ? "Pick-up" : "Delivery"}</dt>
+                          <dd>{o.deliveryFee > 0 ? money(o.deliveryFee) : "Free"}</dd>
+                        </div>
+                        <div>
+                          <dt>Total (AUD)</dt>
+                          <dd>{money(o.total)}</dd>
+                        </div>
+                        {o.gstRegistered && (
+                          <div>
+                            <dt>Includes GST</dt>
+                            <dd>{money(o.gstAmount)}</dd>
+                          </div>
+                        )}
+                        {o.amountRefunded > 0 && (
+                          <div>
+                            <dt>Refunded</dt>
+                            <dd>−{money(o.amountRefunded)}</dd>
+                          </div>
+                        )}
+                        {o.stripePaymentIntent && (
+                          <div>
+                            <dt>Stripe payment</dt>
+                            <dd className="mono">{o.stripePaymentIntent}</dd>
+                          </div>
+                        )}
+                      </dl>
+
+                      {o.stockShortfall && o.stockShortfall.length > 0 && (
+                        <p className="studio-error" role="alert">
+                          Stock was short when this order was paid:{" "}
+                          {o.stockShortfall.map((s) => `${s.missing} × ${s.item} at ${s.studio}`).join(", ")}.
+                          Restock or contact the customer.
+                        </p>
+                      )}
+
+                      {o.status === "payment_review" && (
+                        <p className="studio-error" role="alert">
+                          Stripe charged a different amount from this order's total. Check
+                          the payment in Stripe before fulfilling.
+                        </p>
+                      )}
+
+                      {o.invoiceUrl && (
+                        <p className="studio-muted">
+                          <a href={o.invoiceUrl} target="_blank" rel="noopener noreferrer">
+                            {o.gstRegistered ? "Open tax invoice" : "Open receipt"}
+                          </a>
+                        </p>
+                      )}
+
+                      {isOwner && ["paid", "partially_refunded"].includes(o.paymentStatus) && o.stripePaymentIntent && (
+                        <div className="studio-move-row" style={{ marginTop: 12 }}>
+                          {refundFor === o.id ? (
+                            <>
+                              <input
+                                type="number"
+                                min="0.01"
+                                step="0.01"
+                                value={refundAmount}
+                                onChange={(e) => setRefundAmount(e.target.value)}
+                                placeholder={`Full: ${money(o.total - o.amountRefunded)}`}
+                                aria-label={`Refund amount for ${o.orderNumber}`}
+                              />
+                              <button
+                                className="studio-btn danger"
+                                disabled={busyId === o.id}
+                                onClick={() => refund(o)}
+                              >
+                                Confirm refund
+                              </button>
+                              <button className="studio-btn ghost" onClick={() => setRefundFor(null)}>
+                                Keep payment
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              className="studio-btn ghost"
+                              onClick={() => {
+                                setRefundFor(o.id);
+                                setRefundAmount("");
+                              }}
+                            >
+                              Refund…
+                            </button>
+                          )}
+                        </div>
                       )}
 
                       <p className="studio-muted" style={{ marginTop: 12 }}>
@@ -272,7 +416,11 @@ function AdminOrders() {
                 </div>
 
                 <div className="studio-request-actions">
-                  {!UNPAID.includes(o.status) && (
+                  <span className={`studio-badge ${PAYMENT_TONE[o.paymentStatus] || "pending"}`}>
+                    {PAYMENT_LABEL[o.paymentStatus] || o.paymentStatus}
+                  </span>
+
+                  {!UNPAID.includes(o.status) && o.status !== "refunded" && (
                     <select
                       value={o.status}
                       disabled={busyId === o.id}

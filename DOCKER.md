@@ -76,7 +76,9 @@ Use **test** keys (`sk_test_...`) everywhere except the live site. Outside `NODE
 2. Point a Stripe webhook at `https://<your-domain>/api/stripe/webhook` with these events:
    - `checkout.session.completed`
    - `checkout.session.async_payment_succeeded`
+   - `checkout.session.async_payment_failed`
    - `checkout.session.expired`
+   - `charge.refunded`
 3. Locally, forward events with the Stripe CLI:
 
    ```powershell
@@ -85,7 +87,7 @@ Use **test** keys (`sk_test_...`) everywhere except the live site. Outside `NODE
 
 With Stripe configured, the shop uses a cart with server-priced checkout, and guests can pay booking deposits online. Without it, the shop falls back to each product's Payment Link and bookings are paid in studio.
 
-`SHOP_DELIVERY_FEE` turns on Australian delivery at a flat fee. Leave it empty to offer studio pick-up only.
+Delivery, the free-delivery threshold, GST tax invoices and discount codes are set in the admin dashboard under **Shop settings**. Full Stripe setup steps are in `STRIPE_SETUP.md`.
 
 ## Tests
 
@@ -93,11 +95,12 @@ With Stripe configured, the shop uses a cart with server-priced checkout, and gu
 cd backend
 npm test                 # no database needed
 
-# Full end-to-end suite against a throwaway database:
+# Full end-to-end suite against a throwaway database and Stripe's mock API:
 docker run -d --name bbh-test-pg -e POSTGRES_DB=bbh_test -e POSTGRES_USER=bbh `
   -e POSTGRES_PASSWORD=TestOnly-pg-9271 -p 127.0.0.1:55432:5432 postgres:16-alpine
+docker run -d --name bbh-stripe-mock -p 127.0.0.1:12111:12111 stripe/stripe-mock:latest
 npm run test:integration
-docker rm -f bbh-test-pg
+docker rm -f bbh-test-pg bbh-stripe-mock
 ```
 
 The integration suite drops and recreates the schema of the database it connects to. It refuses to run unless the database name contains `test`.

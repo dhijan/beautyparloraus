@@ -4,8 +4,10 @@ import {
   createProduct,
   deleteProduct,
   getProducts,
+  getStockItemOptions,
   updateProduct,
 } from "../api/adminShopApi";
+import type { StockItemOption } from "../api/adminShopApi";
 import type {
   AdminProduct,
   AdminProductCategory,
@@ -30,6 +32,7 @@ const EMPTY: AdminProductForm = {
   desc: "",
   imageUrl: "",
   paymentLink: "",
+  inventoryItemId: "",
   isActive: true,
 };
 
@@ -42,6 +45,7 @@ function toForm(product: AdminProduct): AdminProductForm {
     desc: product.desc,
     imageUrl: product.imageUrl || "",
     paymentLink: product.paymentLink || "",
+    inventoryItemId: product.inventoryItemId || "",
     isActive: product.isActive,
   };
 }
@@ -56,6 +60,13 @@ function AdminProducts() {
   const [notice, setNotice] = useState("");
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [stockItems, setStockItems] = useState<StockItemOption[]>([]);
+
+  useEffect(() => {
+    getStockItemOptions()
+      .then(setStockItems)
+      .catch(() => setStockItems([]));
+  }, []);
 
   async function load() {
     try {
@@ -151,8 +162,8 @@ function AdminProducts() {
         </div>
 
         <span className="studio-muted">
-          A product needs both a price and a Stripe payment link to be buyable —
-          anything else shows as an email enquiry.
+          Products with a price can be bought through the cart. Link a stock
+          line to deduct stock automatically when an order is paid.
         </span>
       </header>
 
@@ -228,6 +239,21 @@ function AdminProducts() {
               placeholder="https://buy.stripe.com/…"
             />
           </label>
+
+          <label className="studio-field">
+            <span>Stock line (sales deduct from it)</span>
+            <select
+              value={form.inventoryItemId}
+              onChange={(e) => setForm({ ...form, inventoryItemId: e.target.value })}
+            >
+              <option value="">Not tracked — always available</option>
+              {stockItems.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.name} · {item.sku} · {item.onHand} on hand
+                </option>
+              ))}
+            </select>
+          </label>
         </div>
 
         <label className="studio-field" style={{ marginTop: 12 }}>
@@ -293,7 +319,8 @@ function AdminProducts() {
           <p className="studio-muted studio-pad">Nothing matches that filter.</p>
         ) : (
           rows.map((p) => {
-            const buyable = Boolean(p.paymentLink) && Boolean(p.price);
+            // Any priced product sells through the cart; the payment link is a fallback.
+            const buyable = Boolean(p.price);
 
             return (
               <div className="studio-table-row studio-shop-row" key={p.id}>

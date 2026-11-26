@@ -6,7 +6,7 @@ import {
   fmtPrice,
   splitVariant,
 } from "../data/shopProducts";
-import { getCheckoutConfig, getShopProducts } from "../api/shopApi";
+import { cancelCheckout, getCheckoutConfig, getShopProducts } from "../api/shopApi";
 import { useCart } from "../lib/cart";
 import { shopPerks } from "../data/bbhData";
 import type { ShopCategory, ShopProduct } from "../types/shop";
@@ -79,6 +79,14 @@ function Products() {
 
   // group base name -> chosen variant id
   const [chosen, setChosen] = useState<Record<string, number>>({});
+
+  // Back from Stripe without paying: close that checkout so it can no longer
+  // be paid. The cart itself stays as it was.
+  const cancelledOrder = params.get("checkout") === "cancelled" ? params.get("order") : null;
+  const { checkoutKey } = cart;
+  useEffect(() => {
+    if (cancelledOrder) cancelCheckout(cancelledOrder, checkoutKey).catch(() => {});
+  }, [cancelledOrder, checkoutKey]);
 
   useEffect(() => {
     async function loadProducts() {
@@ -342,7 +350,11 @@ function Products() {
                   )}
                 </div>
 
-                {buyable && checkoutOn ? (
+                {buyable && checkoutOn && variant.stock === 0 ? (
+                  <button className="bbh-btn sm bbh-sold-out" disabled>
+                    Out of stock
+                  </button>
+                ) : buyable && checkoutOn ? (
                   <button
                     className="bbh-btn sm"
                     onClick={() => {

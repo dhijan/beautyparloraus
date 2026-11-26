@@ -1048,3 +1048,49 @@ textarea { resize: vertical; }
   border-top: 1px solid rgba(23, 20, 15, 0.12);
   font-size: 18px;
 }
+
+.bbh-cart-code {
+  display: grid;
+  gap: 6px;
+}
+
+.bbh-cart-code .row {
+  display: flex;
+  gap: 8px;
+}
+
+.bbh-cart-code input {
+  flex: 1;
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(23, 20, 15, 0.16);
+  background: #fff;
+  font: inherit;
+  text-transform: uppercase;
+}
+
+.bbh-cart-code button {
+  padding: 0 16px;
+  border-radius: 12px;
+  border: 1px solid rgba(23, 20, 15, 0.2);
+  background: #fff;
+  font: inherit;
+  cursor: pointer;
+}
+
+.bbh-cart-code button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.bbh-cart-code-error {
+  margin: 0;
+  color: #a1352b;
+  font-size: 13px;
+}
+
+.bbh-sold-out {
+  opacity: 0.55;
+  cursor: not-allowed;
+}

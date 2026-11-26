@@ -80,7 +80,11 @@ function CheckoutSuccess() {
           <div className="bbh-mg-head">
             <div>
               <span className={`bbh-mg-badge ${status.paid ? "ok" : ""}`}>
-                {status.paid ? "Paid" : "Waiting for payment confirmation"}
+                {status.paymentStatus === "failed"
+                  ? "Payment failed"
+                  : status.paid
+                    ? "Paid"
+                    : "Waiting for payment confirmation"}
               </span>
               <h2>
                 {status.fulfilment === "pickup"
@@ -88,9 +92,11 @@ function CheckoutSuccess() {
                   : "Delivery in Australia"}
               </h2>
               <p>
-                {status.paid
-                  ? "A receipt is on its way to your email. We will let you know when your order is ready."
-                  : "Stripe has not confirmed this payment yet. Refresh in a minute; if you were charged, your order is safe."}
+                {status.paymentStatus === "failed"
+                  ? "Your bank declined or reversed this payment, so the order was not placed. Your cart is saved — please try again."
+                  : status.paid
+                    ? "A confirmation is on its way to your email. We will let you know when your order is ready."
+                    : "Stripe has not confirmed this payment yet. Refresh in a minute; if you were charged, your order is safe."}
               </p>
             </div>
 
@@ -109,17 +115,39 @@ function CheckoutSuccess() {
                 <dd>{money(item.qty * item.price)}</dd>
               </div>
             ))}
-            {status.deliveryFee > 0 && (
+            <div>
+              <dt>Subtotal</dt>
+              <dd>{money(status.subtotal)}</dd>
+            </div>
+            {status.discount > 0 && (
               <div>
-                <dt>Delivery</dt>
-                <dd>{money(status.deliveryFee)}</dd>
+                <dt>Discount{status.discountCode ? ` (${status.discountCode})` : ""}</dt>
+                <dd>−{money(status.discount)}</dd>
               </div>
             )}
+            <div>
+              <dt>{status.fulfilment === "pickup" ? "Studio pick-up" : "Delivery"}</dt>
+              <dd>{status.deliveryFee > 0 ? money(status.deliveryFee) : "Free"}</dd>
+            </div>
             <div>
               <dt>Total (AUD)</dt>
               <dd>{money(status.total)}</dd>
             </div>
+            {status.gstRegistered && (
+              <div>
+                <dt>Includes GST</dt>
+                <dd>{money(status.gstIncluded)}</dd>
+              </div>
+            )}
           </dl>
+
+          {status.invoiceUrl && (
+            <p className="bbh-note" style={{ marginTop: 16 }}>
+              <a href={status.invoiceUrl} target="_blank" rel="noopener noreferrer">
+                {status.gstRegistered ? "View or print your tax invoice" : "View or print your receipt"}
+              </a>
+            </p>
+          )}
         </div>
       )}
     </main>

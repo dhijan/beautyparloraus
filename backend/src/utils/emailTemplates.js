@@ -1,3 +1,8 @@
+const formatAbn = (abn) => {
+  const d = String(abn || "").replace(/\s/g, "");
+  return d.length === 11 ? `${d.slice(0, 2)} ${d.slice(2, 5)} ${d.slice(5, 8)} ${d.slice(8)}` : d;
+};
+
 // Customer-supplied text (names, product names from Stripe) is escaped before
 // it goes into HTML, so an order or booking cannot inject markup into email.
 function escapeHtml(value) {
@@ -62,14 +67,50 @@ function baseEmailTemplate({ title, message, content }) {
   `;
 }
 
-function orderReceivedTemplate(order) {
+/** Subtotal, discount, delivery, total and GST rows shared by emails and invoices. */
+function totalsRows(order) {
+  const rows = [["Subtotal", formatMoney(order.subtotal)]];
+  if (order.discountAmount > 0) {
+    rows.push([
+      `Discount${order.discountCode ? ` (${escapeHtml(order.discountCode)})` : ""}`,
+      `-${formatMoney(order.discountAmount)}`,
+    ]);
+  }
+  if (order.fulfilment === "delivery") {
+    rows.push(["Delivery", order.deliveryFee > 0 ? formatMoney(order.deliveryFee) : "Free"]);
+  } else {
+    rows.push(["Studio pick-up", "Free"]);
+  }
+  rows.push([`<strong>Total (AUD)</strong>`, `<strong>${formatMoney(order.total)}</strong>`]);
+  if (order.gstRegistered) {
+    rows.push(["Includes GST of", formatMoney(order.gstAmount)]);
+  }
+  return rows;
+}
+
+function totalsHtml(order) {
+  return `
+    <table style="width:100%; border-collapse:collapse; margin-top:12px;">
+      ${totalsRows(order)
+        .map(
+          ([k, v]) => `
+        <tr>
+          <td style="padding:6px 10px; text-align:right;">${k}</td>
+          <td style="padding:6px 10px; text-align:right; width:120px;">${v}</td>
+        </tr>`
+        )
+        .join("")}
+    </table>`;
+}
+
+function orderReceivedTemplate(order, { settings, invoiceUrl } = {}) {
   const message = `
     Hello ${escapeHtml(order.customer.firstName)}, thank you. Payment for your order
     <strong>${escapeHtml(order.orderNumber)}</strong> has been received.
   `;
 
   const content = `
-    <h2 style="font-size:18px;">Order Summary</h2>
+    <h2 style="font-size:18px;">Order summary</h2>
 
     <table style="width:100%; border-collapse:collapse; margin-top:12px;">
       <thead>
@@ -84,23 +125,57 @@ function orderReceivedTemplate(order) {
       </tbody>
     </table>
 
+    ${totalsHtml(order)}
+
     ${
       order.fulfilment === "pickup"
         ? `<p style="margin-top:18px;">Collect from: <strong>${escapeHtml(order.pickupStudioName || "your chosen studio")}</strong>. We will email you when it is ready.</p>`
+        : `<p style="margin-top:18px;">Delivering to: ${escapeHtml(
+            [order.customer.address, order.customer.city, order.customer.postcode].filter(Boolean).join(", ")
+          )}</p>`
+    }
+
+    ${
+      invoiceUrl
+        ? `<p style="margin-top:18px;"><a href="${escapeHtml(invoiceUrl)}">${
+            order.gstRegistered ? "View or print your tax invoice" : "View or print your receipt"
+          }</a></p>`
         : ""
     }
 
-    <p style="text-align:right; font-size:18px; margin-top:18px;">
-      <strong>Total: ${formatMoney(order.total)} AUD</strong>
-    </p>
+    ${
+      settings && settings.businessName
+        ? `<p style="font-size:12px; color:#75656b; margin-top:18px;">${escapeHtml(settings.businessName)}${
+            settings.abn ? ` · ABN ${escapeHtml(formatAbn(settings.abn))}` : ""
+          }</p>`
+        : ""
+    }
   `;
 
   return {
-    subject: `Order Received - ${order.orderNumber}`,
+    subject: `Order confirmed - ${order.orderNumber}`,
     html: baseEmailTemplate({
       title: "Order Confirmation",
       message,
       content,
+    }),
+  };
+}
+
+function orderRefundTemplate(order) {
+  const full = order.paymentStatus === "refunded";
+  const message = `
+    Hello ${escapeHtml(order.customer.firstName)}, we have refunded
+    <strong>${formatMoney(order.amountRefunded)}</strong> for order
+    <strong>${escapeHtml(order.orderNumber)}</strong>${full ? "" : " (part of the order)"}.
+  `;
+
+  return {
+    subject: `Refund processed - ${order.orderNumber}`,
+    html: baseEmailTemplate({
+      title: "Refund",
+      message,
+      content: `<p>Refunds go back to the original payment method and usually appear within 5 to 10 business days, depending on your bank.</p>`,
     }),
   };
 }
@@ -132,6 +207,8 @@ function orderStatusTemplate(order) {
 
 module.exports = {
   escapeHtml,
+  totalsRows,
+  orderRefundTemplate,
   formatMoney,
   baseEmailTemplate,
   orderReceivedTemplate,

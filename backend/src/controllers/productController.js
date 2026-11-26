@@ -39,6 +39,7 @@ function cleanProduct(body) {
       tag: String(body.tag || "").trim().slice(0, 80) || null,
       imageUrl: imageUrl || null,
       paymentLink: paymentLink || null,
+      inventoryItemId: String(body.inventoryItemId || "").trim() || null,
     },
   };
 }
@@ -53,6 +54,10 @@ function formatProduct(row) {
     desc: row.desc,
     imageUrl: row.imageUrl,
     paymentLink: row.paymentLink,
+    inventoryItemId: row.inventoryItemId || null,
+    // null = not linked to a stock line (always available);
+    // otherwise units on hand across all studios.
+    stock: row.stock_total === undefined || row.stock_total === null ? null : Number(row.stock_total),
     isActive: row.is_active,
   };
 }
@@ -71,7 +76,13 @@ async function getProducts(req, res, next) {
         description AS desc,
         image_url AS "imageUrl",
         payment_link AS "paymentLink",
-        is_active
+        inventory_item_id AS "inventoryItemId",
+        is_active,
+        (
+          SELECT COALESCE(SUM(value::int), 0)
+          FROM inventory_items i, jsonb_each_text(i.stock)
+          WHERE i.id = products.inventory_item_id
+        ) AS stock_total
       FROM products
       WHERE is_active = TRUE
     `;
@@ -113,6 +124,7 @@ async function getProductById(req, res, next) {
         description AS desc,
         image_url AS "imageUrl",
         payment_link AS "paymentLink",
+        inventory_item_id AS "inventoryItemId",
         is_active
       FROM products
       WHERE id = $1 AND is_active = TRUE
@@ -143,6 +155,7 @@ async function getAdminProducts(req, res, next) {
         description AS desc,
         image_url AS "imageUrl",
         payment_link AS "paymentLink",
+        inventory_item_id AS "inventoryItemId",
         is_active
       FROM products
       ORDER BY id DESC
@@ -163,7 +176,7 @@ async function createProduct(req, res, next) {
       return res.status(400).json({ error });
     }
 
-    const { name, cat, price, tag, desc, imageUrl, paymentLink } = value;
+    const { name, cat, price, tag, desc, imageUrl, paymentLink, inventoryItemId } = value;
 
     const result = await pool.query(
       `
@@ -174,9 +187,10 @@ async function createProduct(req, res, next) {
         tag,
         description,
         image_url,
-        payment_link
+        payment_link,
+        inventory_item_id
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
       RETURNING 
         id,
         name,
@@ -186,9 +200,10 @@ async function createProduct(req, res, next) {
         description AS desc,
         image_url AS "imageUrl",
         payment_link AS "paymentLink",
+        inventory_item_id AS "inventoryItemId",
         is_active
       `,
-      [name, cat, price, tag, desc, imageUrl, paymentLink]
+      [name, cat, price, tag, desc, imageUrl, paymentLink, inventoryItemId]
     );
 
     await audit(req, {
@@ -213,7 +228,7 @@ async function updateProduct(req, res, next) {
       return res.status(400).json({ error });
     }
 
-    const { name, cat, price, tag, desc, imageUrl, paymentLink } = value;
+    const { name, cat, price, tag, desc, imageUrl, paymentLink, inventoryItemId } = value;
     const isActive = typeof req.body.isActive === "boolean" ? req.body.isActive : null;
     const before = await pool.query(`SELECT price FROM products WHERE id = $1`, [Number(id)]);
 
@@ -229,6 +244,7 @@ async function updateProduct(req, res, next) {
         image_url = $6,
         payment_link = $7,
         is_active = COALESCE($8, is_active),
+        inventory_item_id = $10,
         updated_at = NOW()
       WHERE id = $9
       RETURNING 
@@ -240,9 +256,10 @@ async function updateProduct(req, res, next) {
         description AS desc,
         image_url AS "imageUrl",
         payment_link AS "paymentLink",
+        inventory_item_id AS "inventoryItemId",
         is_active
       `,
-      [name, cat, price, tag, desc, imageUrl, paymentLink, isActive, Number(id)]
+      [name, cat, price, tag, desc, imageUrl, paymentLink, isActive, Number(id), inventoryItemId]
     );
 
     if (result.rows.length === 0) {
