@@ -110,6 +110,22 @@ Run on 26 November 2026.
 
 ## Running locally
 
+### One click (Windows)
+
+Double-click these files in the project folder:
+
+| File | What it does |
+|---|---|
+| `START.bat` | Starts Docker Desktop if needed, then the preview database, the API on port 5050 and the website on port 5180. Opens the website when everything is ready. Safe to run again: anything already running is reused. |
+| `START_ADMIN.bat` | Same, then opens the admin dashboard at http://localhost:5180/admin. |
+| `STOP.bat` | Stops the preview website, API and database container. No data is deleted. Docker Desktop and other projects are left alone. |
+
+- **Settings** are in `.env.preview` in the project folder. It is not committed to Git; `.env.preview.example` is the template. Add Stripe test keys there to switch on the shopping cart.
+- **Logs** are in the `logs` folder.
+- **If a port is in use** by another program, START.bat stops and names that program instead of interfering with it.
+- **The logic** lives in `tools/preview.ps1`. Run `powershell -File tools\preview.ps1 status` to see what is running.
+
+
 ### Option A: development servers (recommended on this computer)
 
 PostgreSQL runs in Docker; the API and website run with Node.

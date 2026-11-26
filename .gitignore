@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+!.env.preview.example
 *.pem
 *.key
 *.p12
@@ -44,6 +45,9 @@ pnpm-debug.log*
 .DS_Store
 Thumbs.db
 *.swp
+
+# --- One-click preview runtime state ---------------------------------------
+.preview/
 
 # --- Local working folders (not part of the project) -----------------------
 Old/
