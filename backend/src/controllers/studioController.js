@@ -1,0 +1,1027 @@
+// Studio console: the day calendar, booking requests, client records, roster,
+// treatment menu, closures and reporting. Staff-only — see studioRoutes.js for
+// which role may call what. Studio scoping is enforced here with scopeFor() and
+// canAccessStudio(), so a manager or staff member only ever sees and changes
+// their own studio.
+
+const pool = require("../config/db");
+const { STUDIOS } = require("../db/salon-data");
+const {
+  formatBlock,
+  formatBooking,
+  formatStaff,
+  formatTreatment,
+  getBookingByRef,
+  getDay,
+  getStaff,
+  getTreatments,
+  withItems,
+} = require("../models/bookingModel");
+const {
+  SHIFT_HOURS,
+  TIMES,
+  HOLDS_CHAIR,
+  dParts,
+  isRealDate,
+  normaliseTime,
+  sydneyNow,
+  t2m,
+} = require("../utils/schedule");
+const { BookingError, changeBooking, placeBooking } = require("../services/bookingService");
+const { scopeFor, canAccessStudio, actorOf } = require("../middleware/adminAuth");
+const { notifyBooking } = require("../utils/bookingEmails");
+const { audit } = require("../utils/audit");
+
+const STUDIO_KEYS = STUDIOS.map((s) => s.k);
+
+function sendError(res, next, error) {
+  if (error instanceof BookingError) {
+    return res.status(error.status).json({ error: error.message });
+  }
+  return next(error);
+}
+
+const todayOr = (date) => (isRealDate(date) ? date : sydneyNow().date);
+
+/** Minutes a therapist is rostered on for the weekday of `date`. */
+function shiftMinutes(staff, date) {
+  const shift = (staff.hours || {})[String(dParts(date).getDay())];
+  return shift ? Math.max(0, t2m(shift[1]) - t2m(shift[0])) : 0;
+}
+
+async function getDayView(req, res, next) {
+  try {
+    const date = todayOr(req.query.date);
+    const studio = scopeFor(req);
+
+    const [staff, day, pending] = await Promise.all([
+      getStaff({ studio }),
+      getDay(date),
+      pool.query(
+        `
+        SELECT COUNT(*)::int AS n
+        FROM bookings
+        WHERE status = 'pending' AND ($1::text IS NULL OR studio = $1)
+          AND booking_date >= $2
+        `,
+        [studio, sydneyNow().date]
+      ),
+    ]);
+
+    const inScope = (b) => !studio || b.studio === studio;
+    const onFloor = await withItems(
+      day.bookings.filter(
+        (b) => inScope(b) && b.status !== "cancelled" && b.status !== "declined"
+      )
+    );
+
+    const minutes = onFloor.reduce((n, b) => n + b.dur, 0);
+    // Capacity is the roster for that weekday, not an assumed nine hours.
+    const capacity = Math.max(
+      1,
+      staff.reduce((n, s) => n + shiftMinutes(s, date), 0)
+    );
+    const confirmed = onFloor.filter((b) => b.status !== "pending");
+
+    res.json({
+      date,
+      today: sydneyNow().date,
+      times: TIMES,
+      staff,
+      bookings: onFloor,
+      blocks: day.blocks.filter((b) => !studio || b.studio === "all" || b.studio === studio),
+      kpis: {
+        bookings: onFloor.length,
+        pendingToday: onFloor.filter((b) => b.status === "pending").length,
+        checkedIn: onFloor.filter((b) => b.checkedInAt).length,
+        revenue: confirmed.reduce((n, b) => n + b.price, 0),
+        utilisation: Math.min(100, Math.round((minutes / capacity) * 100)),
+        therapists: staff.filter((s) => shiftMinutes(s, date) > 0).length,
+        awaiting: pending.rows[0].n,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function getRequests(req, res, next) {
+  try {
+    const studio = scopeFor(req);
+
+    const result = await pool.query(
+      `
+      SELECT b.*, t.title AS treatment_title, s.name AS staff_name
+      FROM bookings b
+      JOIN treatments t ON t.number = b.treatment_number
+      JOIN staff s ON s.id = b.staff_id
+      WHERE b.status = 'pending' AND ($1::text IS NULL OR b.studio = $1)
+      ORDER BY b.booking_date ASC, b.booking_time ASC
+      `,
+      [studio]
+    );
+
+    const rows = await withItems(
+      result.rows.map((row) => ({
+        ...formatBooking(row),
+        treatmentTitle: row.treatment_title,
+        staffName: row.staff_name,
+      }))
+    );
+
+    res.json(
+      rows.map((row) => ({
+        ...row,
+        treatmentTitle: row.items.map((i) => i.title).join(" + ") || row.treatmentTitle,
+      }))
+    );
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** Full detail for the calendar drawer and the QR scanner. */
+async function getBookingDetail(req, res, next) {
+  try {
+    const booking = await getBookingByRef(req.params.ref);
+
+    if (!booking) {
+      return res.status(404).json({ error: "No booking found for that code" });
+    }
+
+    if (!canAccessStudio(req, booking.studio)) {
+      const studio = STUDIOS.find((s) => s.k === booking.studio);
+      return res.status(403).json({
+        error: `This booking is for ${studio ? studio.short : "another studio"}.`,
+      });
+    }
+
+    const [treatments, staff] = await Promise.all([
+      getTreatments(),
+      getStaff({ includeInactive: true }),
+    ]);
+
+    res.json({
+      booking: await withItems(booking),
+      treatment: treatments.find((t) => t.number === booking.treatment) || null,
+      therapist: staff.find((s) => s.id === booking.staffId) || null,
+      studio: STUDIOS.find((s) => s.k === booking.studio) || null,
+      today: sydneyNow().date,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+const STATUS_EMAIL = { confirmed: "confirmed", declined: "declined", cancelled: "cancelled" };
+
+/** Approve, decline, complete, check in, or move to a different slot / therapist. */
+async function updateBooking(req, res, next) {
+  try {
+    const { status, date, time, staffId, checkIn } = req.body || {};
+
+    const { before, after, moved } = await changeBooking(
+      req.params.ref,
+      {
+        status,
+        date,
+        time,
+        staffId,
+        checkIn: typeof checkIn === "boolean" ? checkIn : undefined,
+      },
+      {
+        canAccess: (studio) => canAccessStudio(req, studio),
+        allowPastToday: true,
+      }
+    );
+
+    await audit(req, {
+      action: "booking.update",
+      entity: "booking",
+      entityId: after.ref,
+      studio: after.studio,
+      details: {
+        from: { status: before.status, date: before.date, time: before.time, staffId: before.staffId },
+        to: { status: after.status, date: after.date, time: after.time, staffId: after.staffId },
+        checkIn,
+      },
+    });
+
+    if (after.status !== before.status && STATUS_EMAIL[after.status]) {
+      notifyBooking(STATUS_EMAIL[after.status], after);
+    } else if (moved && HOLDS_CHAIR.has(after.status)) {
+      notifyBooking("moved", after);
+    }
+
+    res.json(after);
+  } catch (error) {
+    sendError(res, next, error);
+  }
+}
+
+/** Walk-in or phone booking: confirmed on the spot, no deposit taken. */
+async function createWalkIn(req, res, next) {
+  try {
+    const body = req.body || {};
+
+    if (!canAccessStudio(req, body.studio)) {
+      return res.status(403).json({ error: "You can only book into your own studio" });
+    }
+
+    const booking = await placeBooking({
+      studio: body.studio,
+      treatments: body.treatments || body.treatment,
+      staffId: body.staffId || "any",
+      date: body.date,
+      time: body.time,
+      name: body.name,
+      phone: body.phone,
+      email: body.email,
+      notes: body.notes,
+      status: "confirmed",
+      channel: body.channel === "walk-in" ? "walk-in" : "phone",
+      createdBy: actorOf(req),
+      requireEmail: false,
+      deposit: false,
+      allowInactive: true,
+      allowPastToday: true,
+    });
+
+    await audit(req, {
+      action: "booking.create",
+      entity: "booking",
+      entityId: booking.ref,
+      studio: booking.studio,
+      details: { channel: booking.channel },
+    });
+
+    if (booking.email) notifyBooking("confirmed", booking);
+
+    res.status(201).json(booking);
+  } catch (error) {
+    sendError(res, next, error);
+  }
+}
+
+async function getClients(req, res, next) {
+  try {
+    const studio = scopeFor(req);
+    const query = String(req.query.q || "").trim().slice(0, 80);
+
+    const result = await pool.query(
+      `
+      SELECT
+        client_phone AS phone,
+        MAX(client_name) AS name,
+        MAX(client_email) AS email,
+        COUNT(*) FILTER (WHERE status = 'completed')::int AS visits,
+        COUNT(*) FILTER (WHERE status IN ('pending', 'confirmed') AND booking_date >= CURRENT_DATE)::int AS upcoming,
+        COALESCE(SUM(price) FILTER (WHERE status = 'completed'), 0) AS spend,
+        MAX(booking_date) FILTER (WHERE status = 'completed') AS last_seen
+      FROM bookings
+      WHERE ($1::text IS NULL OR studio = $1)
+        AND client_phone <> '-'
+        AND ($2 = '' OR client_name ILIKE '%' || $2 || '%' OR client_phone ILIKE '%' || $2 || '%'
+             OR client_email ILIKE '%' || $2 || '%')
+      GROUP BY client_phone
+      ORDER BY spend DESC, name ASC
+      LIMIT 500
+      `,
+      [studio, query]
+    );
+
+    res.json(
+      result.rows.map((row) => ({
+        phone: row.phone,
+        name: row.name,
+        email: row.email,
+        visits: row.visits,
+        upcoming: row.upcoming,
+        spend: Number(row.spend),
+        lastSeen: row.last_seen || null,
+      }))
+    );
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function getClient(req, res, next) {
+  try {
+    const { phone } = req.params;
+    const studio = scopeFor(req);
+
+    const [history, notes] = await Promise.all([
+      pool.query(
+        `
+        SELECT b.*, t.title AS treatment_title, s.name AS staff_name
+        FROM bookings b
+        JOIN treatments t ON t.number = b.treatment_number
+        JOIN staff s ON s.id = b.staff_id
+        WHERE b.client_phone = $1 AND ($2::text IS NULL OR b.studio = $2)
+        ORDER BY b.booking_date DESC, b.booking_time DESC
+        LIMIT 30
+        `,
+        [phone, studio]
+      ),
+      pool.query(
+        `
+        SELECT * FROM client_notes
+        WHERE client_phone = $1
+        ORDER BY created_at DESC
+        `,
+        [phone]
+      ),
+    ]);
+
+    if (history.rowCount === 0) {
+      return res.status(404).json({ error: "No client with that mobile" });
+    }
+
+    const rows = await withItems(
+      history.rows.map((row) => ({
+        ...formatBooking(row),
+        treatmentTitle: row.treatment_title,
+        staffName: row.staff_name,
+      }))
+    );
+
+    res.json({
+      phone,
+      name: history.rows[0].client_name,
+      email: history.rows[0].client_email,
+      history: rows.map((row) => ({
+        ...row,
+        treatmentTitle: row.items.map((i) => i.title).join(" + ") || row.treatmentTitle,
+      })),
+      notes: notes.rows.map((row) => ({
+        id: row.id,
+        body: row.body,
+        author: row.author,
+        createdAt: row.created_at,
+      })),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function addClientNote(req, res, next) {
+  try {
+    const body = String(req.body?.body || "").trim();
+
+    if (!body) {
+      return res.status(400).json({ error: "Note cannot be empty" });
+    }
+    if (body.length > 2000) {
+      return res.status(400).json({ error: "Keep notes under 2000 characters" });
+    }
+
+    const studio = scopeFor(req);
+    const known = await pool.query(
+      `SELECT 1 FROM bookings WHERE client_phone = $1 AND ($2::text IS NULL OR studio = $2) LIMIT 1`,
+      [req.params.phone, studio]
+    );
+
+    if (known.rowCount === 0) {
+      return res.status(404).json({ error: "No client with that mobile" });
+    }
+
+    const inserted = await pool.query(
+      `
+      INSERT INTO client_notes (client_phone, body, author)
+      VALUES ($1, $2, $3)
+      RETURNING *
+      `,
+      [req.params.phone, body, actorOf(req)]
+    );
+
+    res.status(201).json({
+      id: inserted.rows[0].id,
+      body: inserted.rows[0].body,
+      author: inserted.rows[0].author,
+      createdAt: inserted.rows[0].created_at,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function getRoster(req, res, next) {
+  try {
+    res.json({
+      staff: await getStaff({ studio: scopeFor(req) }),
+      hourOptions: SHIFT_HOURS,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * Replaces a therapist's whole week — the roster editor sends the full map.
+ * Live future appointments that no longer fit are returned as `conflicts` so
+ * the studio can move them; they are not cancelled automatically.
+ */
+async function updateStaffHours(req, res, next) {
+  try {
+    const { hours } = req.body || {};
+
+    if (!hours || typeof hours !== "object" || Array.isArray(hours)) {
+      return res.status(400).json({ error: "hours must be an object" });
+    }
+
+    const clean = {};
+    for (const [day, span] of Object.entries(hours)) {
+      const from = Array.isArray(span) ? normaliseTime(span[0]) : null;
+      const to = Array.isArray(span) ? normaliseTime(span[1]) : null;
+
+      if (
+        !/^[0-6]$/.test(day) ||
+        !from ||
+        !to ||
+        !SHIFT_HOURS.includes(from) ||
+        !SHIFT_HOURS.includes(to) ||
+        t2m(from) >= t2m(to)
+      ) {
+        return res
+          .status(400)
+          .json({ error: "Each day must be [from, to] on the half hour, with from before to" });
+      }
+      clean[day] = [from, to];
+    }
+
+    const current = await pool.query(`SELECT * FROM staff WHERE id = $1`, [req.params.id]);
+
+    if (current.rowCount === 0) {
+      return res.status(404).json({ error: "Unknown therapist" });
+    }
+    if (!canAccessStudio(req, current.rows[0].studio)) {
+      return res.status(403).json({ error: "That therapist works at another studio" });
+    }
+
+    const updated = await pool.query(
+      `UPDATE staff SET hours = $2 WHERE id = $1 RETURNING *`,
+      [req.params.id, JSON.stringify(clean)]
+    );
+    const therapist = formatStaff(updated.rows[0]);
+
+    const upcoming = await pool.query(
+      `
+      SELECT * FROM bookings
+      WHERE staff_id = $1 AND status IN ('pending', 'confirmed') AND booking_date >= CURRENT_DATE
+      ORDER BY booking_date, booking_time
+      `,
+      [therapist.id]
+    );
+
+    const conflicts = upcoming.rows
+      .map(formatBooking)
+      .filter((b) => {
+        const shift = clean[String(dParts(b.date).getDay())];
+        return !shift || t2m(b.time) < t2m(shift[0]) || t2m(b.time) + b.dur > t2m(shift[1]);
+      })
+      .map((b) => ({ ref: b.ref, date: b.date, time: b.time, name: b.name }));
+
+    await audit(req, {
+      action: "roster.update",
+      entity: "staff",
+      entityId: therapist.id,
+      studio: therapist.studio,
+      details: { hours: clean, conflicts: conflicts.length },
+    });
+
+    res.json({ ...therapist, conflicts });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** Sets which treatment categories a therapist is qualified for. */
+async function updateStaffSkills(req, res, next) {
+  try {
+    const cats = req.body?.cats;
+
+    if (!Array.isArray(cats) || cats.some((c) => typeof c !== "string")) {
+      return res.status(400).json({ error: "cats must be a list of treatment categories" });
+    }
+
+    const labels = await pool.query(`SELECT DISTINCT label FROM treatments`);
+    const known = new Set(labels.rows.map((r) => r.label));
+    const clean = [...new Set(cats.map((c) => c.trim()))].filter((c) => known.has(c));
+
+    const current = await pool.query(`SELECT studio FROM staff WHERE id = $1`, [req.params.id]);
+    if (current.rowCount === 0) {
+      return res.status(404).json({ error: "Unknown therapist" });
+    }
+    if (!canAccessStudio(req, current.rows[0].studio)) {
+      return res.status(403).json({ error: "That therapist works at another studio" });
+    }
+
+    const updated = await pool.query(`UPDATE staff SET cats = $2 WHERE id = $1 RETURNING *`, [
+      req.params.id,
+      JSON.stringify(clean),
+    ]);
+
+    await audit(req, {
+      action: "staff.skills",
+      entity: "staff",
+      entityId: req.params.id,
+      studio: current.rows[0].studio,
+      details: { cats: clean },
+    });
+
+    res.json(formatStaff(updated.rows[0]));
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function getMenu(req, res, next) {
+  try {
+    res.json(await getTreatments());
+  } catch (error) {
+    next(error);
+  }
+}
+
+function checkTreatmentFields({ dur, price, title, label }, { creating }) {
+  if (creating || dur !== undefined) {
+    const n = Number(dur);
+    if (!Number.isInteger(n) || n < 5 || n > 480 || n % 5 !== 0) {
+      return "Duration must be 5 to 480 minutes, in steps of 5";
+    }
+  }
+  if (creating || price !== undefined) {
+    const n = Number(price);
+    if (!Number.isFinite(n) || n < 0 || n > 10000) return "Price must be between $0 and $10,000";
+  }
+  // Title and category are what the public menu reads — blanking either
+  // would leave an unnamed row on /services and in the booking flow.
+  if ((creating || title !== undefined) && !String(title || "").trim()) {
+    return "Treatment name cannot be empty";
+  }
+  if ((creating || label !== undefined) && !String(label || "").trim()) {
+    return "Category cannot be empty";
+  }
+  return null;
+}
+
+async function updateTreatment(req, res, next) {
+  try {
+    const { dur, price, isActive, title, label, description } = req.body || {};
+
+    const problem = checkTreatmentFields(req.body || {}, { creating: false });
+    if (problem) return res.status(400).json({ error: problem });
+
+    const before = await pool.query(`SELECT * FROM treatments WHERE number = $1`, [
+      req.params.number,
+    ]);
+
+    if (before.rowCount === 0) {
+      return res.status(404).json({ error: "Unknown treatment" });
+    }
+
+    // Existing appointments keep the price and duration they were booked at.
+    const updated = await pool.query(
+      `
+      UPDATE treatments
+      SET dur = COALESCE($2, dur),
+          price = COALESCE($3, price),
+          is_active = COALESCE($4, is_active),
+          title = COALESCE($5, title),
+          label = COALESCE($6, label),
+          description = COALESCE($7, description)
+      WHERE number = $1
+      RETURNING *
+      `,
+      [
+        req.params.number,
+        dur === undefined ? null : Number(dur),
+        price === undefined ? null : Math.round(Number(price) * 100) / 100,
+        isActive === undefined ? null : Boolean(isActive),
+        title === undefined ? null : String(title).trim().slice(0, 160),
+        label === undefined ? null : String(label).trim().toUpperCase().slice(0, 80),
+        description === undefined ? null : String(description).trim().slice(0, 2000),
+      ]
+    );
+
+    const was = formatTreatment(before.rows[0]);
+    const now = formatTreatment(updated.rows[0]);
+
+    await audit(req, {
+      action: "treatment.update",
+      entity: "treatment",
+      entityId: now.number,
+      details: {
+        price: was.price !== now.price ? [was.price, now.price] : undefined,
+        dur: was.dur !== now.dur ? [was.dur, now.dur] : undefined,
+        isActive: was.isActive !== now.isActive ? now.isActive : undefined,
+      },
+    });
+
+    res.json(now);
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function createTreatment(req, res, next) {
+  try {
+    const body = req.body || {};
+    const problem = checkTreatmentFields(body, { creating: true });
+    if (problem) return res.status(400).json({ error: problem });
+
+    const inserted = await pool.query(
+      `
+      INSERT INTO treatments (number, label, title, dur, price, description, is_active)
+      SELECT LPAD((COALESCE(MAX(number::int), 0) + 1)::text, 2, '0'), $1, $2, $3, $4, $5, TRUE
+      FROM treatments
+      WHERE number ~ '^[0-9]+$'
+      RETURNING *
+      `,
+      [
+        String(body.label).trim().toUpperCase().slice(0, 80),
+        String(body.title).trim().slice(0, 160),
+        Number(body.dur),
+        Math.round(Number(body.price) * 100) / 100,
+        String(body.description || "").trim().slice(0, 2000),
+      ]
+    );
+
+    const created = formatTreatment(inserted.rows[0]);
+
+    await audit(req, {
+      action: "treatment.create",
+      entity: "treatment",
+      entityId: created.number,
+      details: { title: created.title, price: created.price },
+    });
+
+    res.status(201).json(created);
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function getBlocks(req, res, next) {
+  try {
+    const studio = scopeFor(req);
+
+    const result = await pool.query(
+      `
+      SELECT * FROM blocks
+      WHERE block_date >= CURRENT_DATE - INTERVAL '7 days'
+        AND ($1::text IS NULL OR studio = 'all' OR studio = $1)
+      ORDER BY block_date ASC, from_time ASC
+      `,
+      [studio]
+    );
+
+    res.json(result.rows.map(formatBlock));
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * Blocks out time. Live appointments already inside the window are returned
+ * as `affected` so the studio can contact and move those guests.
+ */
+async function createBlock(req, res, next) {
+  try {
+    const { studio = "all", staffId = "all", date, reason } = req.body || {};
+    const from = normaliseTime(req.body?.from);
+    const to = normaliseTime(req.body?.to);
+
+    if (!isRealDate(date) || !from || !to) {
+      return res.status(400).json({ error: "date, from and to are required" });
+    }
+
+    if (date < sydneyNow().date) {
+      return res.status(400).json({ error: "That date has already passed" });
+    }
+
+    if (t2m(from) >= t2m(to)) {
+      return res.status(400).json({ error: "The end time must be after the start" });
+    }
+
+    if (studio !== "all" && !STUDIO_KEYS.includes(studio)) {
+      return res.status(400).json({ error: "Unknown studio" });
+    }
+
+    if (studio === "all" ? req.admin.role !== "owner" : !canAccessStudio(req, studio)) {
+      return res.status(403).json({ error: "You can only close your own studio" });
+    }
+
+    if (staffId !== "all") {
+      const therapist = (await getStaff({ includeInactive: true })).find((s) => s.id === staffId);
+      if (!therapist || (studio !== "all" && therapist.studio !== studio)) {
+        return res.status(400).json({ error: "That therapist does not work at this studio" });
+      }
+    }
+
+    const inserted = await pool.query(
+      `
+      INSERT INTO blocks (studio, staff_id, block_date, from_time, to_time, reason, created_by)
+      VALUES ($1, $2, $3, $4, $5, $6, $7)
+      RETURNING *
+      `,
+      [
+        studio,
+        staffId,
+        date,
+        from,
+        to,
+        String(reason || "").trim().slice(0, 160) || "Blocked",
+        actorOf(req),
+      ]
+    );
+    const block = formatBlock(inserted.rows[0]);
+
+    const [staff, day] = await Promise.all([getStaff({ includeInactive: true }), getDay(date)]);
+    const affected = day.bookings
+      .filter((b) => HOLDS_CHAIR.has(b.status))
+      .filter((b) => {
+        const therapist = staff.find((s) => s.id === b.staffId);
+        return (
+          therapist &&
+          (staffId === "all" || staffId === b.staffId) &&
+          (studio === "all" || studio === b.studio) &&
+          t2m(b.time) < t2m(to) &&
+          t2m(b.time) + b.dur > t2m(from)
+        );
+      })
+      .map((b) => ({ ref: b.ref, time: b.time, name: b.name, phone: b.phone, studio: b.studio }));
+
+    await audit(req, {
+      action: "closure.create",
+      entity: "block",
+      entityId: block.id,
+      studio: studio === "all" ? null : studio,
+      details: { date, from, to, staffId, affected: affected.length },
+    });
+
+    res.status(201).json({ ...block, affected });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function deleteBlock(req, res, next) {
+  try {
+    const found = await pool.query(`SELECT * FROM blocks WHERE id = $1`, [Number(req.params.id)]);
+
+    if (found.rowCount === 0) {
+      return res.status(404).json({ error: "Unknown closure" });
+    }
+
+    const block = found.rows[0];
+    if (block.studio === "all" ? req.admin.role !== "owner" : !canAccessStudio(req, block.studio)) {
+      return res.status(403).json({ error: "You can only remove your own studio's closures" });
+    }
+
+    await pool.query(`DELETE FROM blocks WHERE id = $1`, [block.id]);
+
+    await audit(req, {
+      action: "closure.delete",
+      entity: "block",
+      entityId: block.id,
+      studio: block.studio === "all" ? null : block.studio,
+      details: formatBlock(block),
+    });
+
+    res.status(204).end();
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function getReports(req, res, next) {
+  try {
+    const studio = scopeFor(req);
+    const today = sydneyNow().date;
+    const from = isRealDate(req.query.from) ? req.query.from : null;
+    const to = isRealDate(req.query.to) ? req.query.to : null;
+
+    // Treatment lines: booking_items where present, otherwise the booking row
+    // itself (appointments made before multi-treatment bookings existed).
+    const LINES = `
+      SELECT b.ref, b.studio, b.status, b.booking_date,
+             COALESCE(bi.treatment_number, b.treatment_number) AS number,
+             COALESCE(bi.title, t.title) AS title,
+             COALESCE(bi.price, b.price) AS price
+      FROM bookings b
+      LEFT JOIN booking_items bi ON bi.booking_ref = b.ref
+      LEFT JOIN treatments t ON t.number = b.treatment_number
+    `;
+
+    const range = `($2::date IS NULL OR booking_date >= $2) AND ($3::date IS NULL OR booking_date <= $3)`;
+
+    const [totals, byStudio, byTreatment, staff, shop] = await Promise.all([
+      pool.query(
+        `
+        SELECT
+          COALESCE(SUM(price) FILTER (WHERE status = 'completed'), 0) AS completed_revenue,
+          COUNT(*) FILTER (WHERE status = 'completed')::int AS completed_count,
+          COALESCE(SUM(price) FILTER (WHERE status = 'confirmed'), 0) AS booked_revenue,
+          COUNT(*) FILTER (WHERE status = 'confirmed')::int AS confirmed_count,
+          COUNT(*) FILTER (WHERE status IN ('cancelled', 'declined'))::int AS lost_count,
+          COALESCE(SUM(deposit) FILTER (WHERE paid), 0) AS deposits_taken,
+          COUNT(*)::int AS total_count
+        FROM bookings
+        WHERE ($1::text IS NULL OR studio = $1) AND ${range}
+        `,
+        [studio, from, to]
+      ),
+      pool.query(
+        `
+        SELECT studio, COALESCE(SUM(price), 0) AS revenue
+        FROM bookings
+        WHERE status IN ('completed', 'confirmed')
+          AND ($1::text IS NULL OR studio = $1)
+          AND ${from || to ? range : "booking_date >= CURRENT_DATE - INTERVAL '30 days' AND $2::date IS NULL AND $3::date IS NULL"}
+        GROUP BY studio
+        `,
+        [studio, from, to]
+      ),
+      pool.query(
+        `
+        SELECT number, title, COUNT(*)::int AS bookings, COALESCE(SUM(price), 0) AS revenue
+        FROM (${LINES}) lines
+        WHERE status IN ('completed', 'confirmed')
+          AND ($1::text IS NULL OR studio = $1) AND ${range}
+        GROUP BY number, title
+        ORDER BY revenue DESC
+        LIMIT 8
+        `,
+        [studio, from, to]
+      ),
+      pool.query(
+        `
+        SELECT s.id, s.name, s.studio, s.hours,
+               COALESCE(SUM(b.dur) FILTER (
+                 WHERE b.status IN ('pending', 'confirmed')
+                   AND b.booking_date BETWEEN CURRENT_DATE AND CURRENT_DATE + 6
+               ), 0)::int AS booked_minutes
+        FROM staff s
+        LEFT JOIN bookings b ON b.staff_id = s.id
+        WHERE s.is_active = TRUE AND ($1::text IS NULL OR s.studio = $1)
+        GROUP BY s.id, s.name, s.studio, s.hours
+        ORDER BY s.id
+        `,
+        [studio]
+      ),
+      pool.query(
+        `
+        SELECT COALESCE(SUM(total), 0) AS revenue, COUNT(*)::int AS orders
+        FROM orders
+        WHERE paid_at IS NOT NULL AND status NOT IN ('cancelled', 'refunded')
+          AND ($1::date IS NULL OR created_at::date >= $1)
+          AND ($2::date IS NULL OR created_at::date <= $2)
+        `,
+        [from, to]
+      ),
+    ]);
+
+    const t = totals.rows[0];
+    const studioRevenue = Object.fromEntries(
+      byStudio.rows.map((row) => [row.studio, Number(row.revenue)])
+    );
+
+    // Rostered minutes over the next seven days, from each therapist's hours.
+    const weekCapacity = (hours) =>
+      [0, 1, 2, 3, 4, 5, 6].reduce((n, offset) => {
+        const d = new Date(`${today}T12:00:00`);
+        d.setDate(d.getDate() + offset);
+        const shift = (hours || {})[String(d.getDay())];
+        return n + (shift ? t2m(shift[1]) - t2m(shift[0]) : 0);
+      }, 0);
+
+    res.json({
+      range: { from, to },
+      kpis: {
+        completedRevenue: Number(t.completed_revenue),
+        completedCount: t.completed_count,
+        bookedRevenue: Number(t.booked_revenue),
+        confirmedCount: t.confirmed_count,
+        averageTicket: t.completed_count
+          ? Number(t.completed_revenue) / t.completed_count
+          : 0,
+        lostCount: t.lost_count,
+        cancellationRate: t.total_count
+          ? Math.round((t.lost_count / t.total_count) * 100)
+          : 0,
+        depositsTaken: Number(t.deposits_taken),
+        // Shop sales are company-wide; only owners see them.
+        shopRevenue: req.admin.role === "owner" ? Number(shop.rows[0].revenue) : null,
+        shopOrders: req.admin.role === "owner" ? shop.rows[0].orders : null,
+      },
+      studios: STUDIOS.filter((s) => !studio || s.k === studio).map((s) => ({
+        key: s.k,
+        name: s.short,
+        revenue: studioRevenue[s.k] || 0,
+      })),
+      treatments: byTreatment.rows.map((row) => ({
+        number: row.number,
+        title: row.title,
+        bookings: row.bookings,
+        revenue: Number(row.revenue),
+      })),
+      staff: staff.rows.map((row) => {
+        const capacity = weekCapacity(row.hours);
+        return {
+          id: row.id,
+          name: row.name,
+          studio: row.studio,
+          utilisation: capacity
+            ? Math.min(100, Math.round((row.booked_minutes / capacity) * 100))
+            : 0,
+        };
+      }),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function getStudios(req, res, next) {
+  try {
+    const studio = scopeFor(req);
+
+    res.json({
+      studios: STUDIOS,
+      treatments: await getTreatments(),
+      staff: await getStaff({ studio }),
+      times: TIMES,
+      today: sydneyNow().date,
+      admin: {
+        username: req.admin.username,
+        name: req.admin.name,
+        role: req.admin.role,
+        studio: req.admin.studio || null,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function getAuditLog(req, res, next) {
+  try {
+    const studio = scopeFor(req);
+    const entity = req.query.entity ? String(req.query.entity) : null;
+    const entityId = req.query.entityId ? String(req.query.entityId) : null;
+
+    const result = await pool.query(
+      `
+      SELECT * FROM audit_log
+      WHERE ($1::text IS NULL OR studio = $1)
+        AND ($2::text IS NULL OR entity = $2)
+        AND ($3::text IS NULL OR entity_id = $3)
+      ORDER BY created_at DESC
+      LIMIT 100
+      `,
+      [studio, entity, entityId]
+    );
+
+    res.json(
+      result.rows.map((row) => ({
+        id: Number(row.id),
+        actor: row.actor,
+        role: row.actor_role,
+        action: row.action,
+        entity: row.entity,
+        entityId: row.entity_id,
+        studio: row.studio,
+        details: row.details,
+        createdAt: row.created_at,
+      }))
+    );
+  } catch (error) {
+    next(error);
+  }
+}
+
+module.exports = {
+  getDayView,
+  getRequests,
+  getBookingDetail,
+  updateBooking,
+  createWalkIn,
+  getClients,
+  getClient,
+  addClientNote,
+  getRoster,
+  updateStaffHours,
+  updateStaffSkills,
+  getMenu,
+  updateTreatment,
+  createTreatment,
+  getBlocks,
+  createBlock,
+  deleteBlock,
+  getReports,
+  getStudios,
+  getAuditLog,
+};
