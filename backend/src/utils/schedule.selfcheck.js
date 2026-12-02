@@ -7,6 +7,9 @@ const assert = require("node:assert/strict");
 const {
   TIMES,
   depositFor,
+  depositCentsFor,
+  toCents,
+  holdsChair,
   freeAt,
   isoDate,
   slotsFor,
@@ -45,9 +48,14 @@ assert.equal(t12("0:30"), "12:30am");
 
 /* deposits */
 
-assert.equal(depositFor(99), 20, "20% of 99 rounds to the nearest $5");
+assert.equal(depositFor(99), 19.8, "the deposit is exactly 20%: $99 -> $19.80");
+assert.equal(depositCentsFor(9900), 1980);
+assert.equal(9900 - depositCentsFor(9900), 7920, "remaining balance $79.20");
 assert.equal(depositFor(600), 120);
-assert.equal(depositFor(10), 10, "never below the $10 floor");
+assert.equal(depositFor(12.5), 2.5);
+assert.equal(depositCentsFor(3333), 667, "rounded to the nearest cent");
+assert.equal(toCents(19.8), 1980, "no floating-point drift");
+assert.equal(toCents(0.1 + 0.2), 30);
 
 /* overlap detection */
 
@@ -201,3 +209,14 @@ assert.equal(
 );
 
 console.log("schedule self-check passed");
+
+// A temporary online hold blocks the chair only until it expires.
+{
+  const future = new Date(Date.now() + 10 * 60000).toISOString();
+  const past = new Date(Date.now() - 60000).toISOString();
+  assert.equal(holdsChair({ status: "awaiting_payment", holdExpiresAt: future }), true);
+  assert.equal(holdsChair({ status: "awaiting_payment", holdExpiresAt: past }), false);
+  assert.equal(holdsChair({ status: "confirmed" }), true);
+  assert.equal(holdsChair({ status: "expired" }), false);
+  console.log("payment holds and exact deposits OK");
+}

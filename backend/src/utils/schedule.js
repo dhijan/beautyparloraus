@@ -111,10 +111,29 @@ const SHIFT_HOURS = (() => {
   return out;
 })();
 
-const HOLDS_CHAIR = new Set(["pending", "confirmed"]);
+/**
+ * Statuses that occupy the chair. "awaiting_payment" is a temporary online
+ * reservation while the guest pays on Stripe; it stops holding the chair the
+ * moment its hold time runs out (see holdsChair), even before the background
+ * job marks it expired.
+ */
+const HOLDS_CHAIR = new Set(["pending", "confirmed", "awaiting_payment"]);
 
-/** 20% of the treatment price, rounded to $5, never under $10. */
-const depositFor = (price) => Math.max(10, Math.round((Number(price) * 0.2) / 5) * 5);
+function holdsChair(booking, now = new Date()) {
+  if (!HOLDS_CHAIR.has(booking.status)) return false;
+  if (booking.status !== "awaiting_payment") return true;
+  return !booking.holdExpiresAt || new Date(booking.holdExpiresAt).getTime() > now.getTime();
+}
+
+/** Dollars to integer cents without floating-point drift ($19.80 -> 1980). */
+const toCents = (amount) => Math.round(Number(amount || 0) * 100);
+
+/** The online deposit: exactly 20% of the price, in cents ($99 -> 1980). */
+const DEPOSIT_PERCENT = 20;
+const depositCentsFor = (totalCents) => Math.round((Number(totalCents) * DEPOSIT_PERCENT) / 100);
+
+/** The same deposit in dollars ($99 -> 19.8). */
+const depositFor = (price) => depositCentsFor(toCents(price)) / 100;
 
 /**
  * Can `staff` take a `dur`-minute appointment starting at `start` on `date`?
@@ -139,7 +158,7 @@ function freeAt(staff, date, start, dur, bookings, blocks, ignoreRef) {
     (b) =>
       b.staffId === staff.id &&
       b.ref !== ignoreRef &&
-      HOLDS_CHAIR.has(b.status) &&
+      holdsChair(b) &&
       start < t2m(b.time) + b.dur &&
       start + dur > t2m(b.time)
   );
@@ -200,6 +219,10 @@ module.exports = {
   TIMES,
   SHIFT_HOURS,
   HOLDS_CHAIR,
+  holdsChair,
+  toCents,
+  DEPOSIT_PERCENT,
+  depositCentsFor,
   depositFor,
   freeAt,
   slotsFor,

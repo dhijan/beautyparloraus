@@ -11,9 +11,9 @@ import type { Studio } from "../api/bookingApi";
 import type { AdminRole } from "../api/adminAuthApi";
 
 const ROLE_COPY: Record<AdminRole, string> = {
-  owner: "Every studio, prices, products, reports and team access",
-  manager: "One studio: diary, roster, closures, stock, reports and shop orders",
-  staff: "One studio: diary, check-in, walk-ins, client notes, stock sales and usage",
+  owner: "Everything: website, products, prices, bookings, stock, reports, settings and accounts",
+  manager: "One location: bookings, calendar, staff and roster, stock, orders and reports",
+  staff: "One location: appointments, check-in, payments at the counter, in-store sales and stock use",
 };
 
 const blankDraft = {
@@ -22,6 +22,7 @@ const blankDraft = {
   role: "staff" as AdminRole,
   studio: "R",
   password: "",
+  email: "",
 };
 
 function AdminTeam() {
@@ -68,11 +69,11 @@ function AdminTeam() {
       <header className="studio-head">
         <div>
           <div className="studio-eyebrow">Owner only</div>
-          <h1>Team access</h1>
+          <h1>User management</h1>
         </div>
         <span className="studio-muted">
           Give everyone their own sign-in. Managers and staff only ever see
-          their own studio.
+          their own location.
         </span>
       </header>
 
@@ -128,6 +129,18 @@ function AdminTeam() {
               onChange={(e) => setDraft({ ...draft, name: e.target.value })}
               maxLength={120}
               placeholder="Shown in the console"
+            />
+          </label>
+
+          <label className="studio-field">
+            <span>Email (for password resets)</span>
+            <input
+              type="email"
+              value={draft.email}
+              onChange={(e) => setDraft({ ...draft, email: e.target.value })}
+              autoComplete="off"
+              maxLength={160}
+              placeholder="name@example.com"
             />
           </label>
 
@@ -206,9 +219,11 @@ function AdminTeam() {
                   <span className={`studio-badge ${m.isActive ? "confirmed" : "cancelled"}`}>
                     {m.isActive ? "Active" : "Disabled"}
                   </span>
+                  {m.locked && <span className="studio-badge cancelled">Locked</span>}
                 </div>
                 <div className="studio-muted">
                   {m.role[0].toUpperCase() + m.role.slice(1)} · {studioName(m.studio)} ·{" "}
+                  {m.email ? `${m.email} · ` : "no email · "}
                   {m.lastLoginAt
                     ? `last signed in ${new Date(m.lastLoginAt).toLocaleDateString("en-AU")}`
                     : "never signed in"}
@@ -254,6 +269,17 @@ function AdminTeam() {
                 >
                   {resetFor === m.id ? "Close" : "Reset password"}
                 </button>
+                {m.locked && (
+                  <button
+                    className="studio-btn ghost"
+                    disabled={busy}
+                    onClick={() =>
+                      run(() => updateTeamMember(m.id, { unlock: true }).then(() => {}), `${m.username} unlocked.`)
+                    }
+                  >
+                    Unlock
+                  </button>
+                )}
                 <button
                   className={`studio-btn ${m.isActive ? "danger" : "solid"}`}
                   disabled={busy}

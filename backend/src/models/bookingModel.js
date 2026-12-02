@@ -7,22 +7,33 @@ const { fromSqlDate, fromSqlTime } = require("../utils/schedule");
 function formatTreatment(row) {
   return {
     number: row.number,
-    label: row.label,
+    // The category's current name. Kept for display and older callers; the
+    // stable link is categoryId.
+    label: row.category_name || row.label,
+    categoryId: row.category_id ?? null,
     title: row.title,
     dur: row.dur,
     price: Number(row.price),
     description: row.description,
+    imageUrl: row.image_url || row.category_image || "",
+    displayOrder: row.display_order ?? 0,
+    // Location keys this treatment is offered at. Empty = every location.
+    locations: Array.isArray(row.locations) ? row.locations : [],
     isActive: row.is_active,
+    archived: Boolean(row.archived_at),
   };
 }
 
 function formatStaff(row) {
+  const categoryIds = Array.isArray(row.category_ids) ? row.category_ids.map(Number) : [];
   return {
     id: row.id,
     name: row.name,
     role: row.role,
     studio: row.studio,
-    cats: row.cats || [],
+    categoryIds,
+    // Category names, for display. Derived from categoryIds when available.
+    cats: Array.isArray(row.category_names) ? row.category_names : row.cats || [],
     hours: row.hours || {},
     isActive: row.is_active,
   };
@@ -46,6 +57,22 @@ function formatBooking(row) {
     status: row.status,
     paid: row.paid,
     channel: row.channel,
+    paymentOption: row.payment_option || "in_store",
+    paymentStatus: row.payment_status || (row.paid ? "deposit_paid" : "unpaid"),
+    amountPaid: Number(row.amount_paid || 0),
+    amountRefunded: Number(row.amount_refunded || 0),
+    onlineAmount: Number(row.online_amount || 0),
+    // What is still owed at the studio.
+    balanceDue: Math.max(
+      0,
+      Math.round(Number(row.price) * 100) - Math.round(Number(row.amount_paid || 0) * 100)
+    ) / 100,
+    holdExpiresAt: row.hold_expires_at || null,
+    balancePaidAt: row.balance_paid_at || null,
+    balanceMethod: row.balance_method || "",
+    stripeSessionId: row.stripe_session_id || null,
+    stripePaymentIntent: row.stripe_payment_intent || null,
+    cancelReason: row.cancel_reason || "",
     checkedInAt: row.checked_in_at || null,
     createdAt: row.created_at,
     // Filled in by withItems(); a single-treatment booking has one item.
@@ -117,33 +144,47 @@ function formatBlock(row) {
   };
 }
 
-async function getTreatments({ activeOnly = false } = {}) {
-  const result = await pool.query(
+const TREATMENT_SELECT = `
+  SELECT t.*, c.name AS category_name, c.image_url AS category_image,
+         c.display_order AS category_order, c.is_active AS category_active
+  FROM treatments t
+  LEFT JOIN categories c ON c.id = t.category_id
+`;
+
+/**
+ * The menu. activeOnly = what guests can book: active, not archived, and in
+ * an active category.
+ */
+async function getTreatments({ activeOnly = false, includeArchived = false } = {}, db = pool) {
+  const result = await db.query(
     `
-    SELECT * FROM treatments
-    ${activeOnly ? "WHERE is_active = TRUE" : ""}
-    ORDER BY number ASC
-    `
+    ${TREATMENT_SELECT}
+    WHERE (${activeOnly ? "t.is_active = TRUE AND t.archived_at IS NULL AND COALESCE(c.is_active, TRUE) AND c.archived_at IS NULL" : "TRUE"})
+      AND ($1::boolean OR t.archived_at IS NULL)
+    ORDER BY COALESCE(c.display_order, 999), t.display_order, t.number
+    `,
+    [includeArchived]
   );
 
   return result.rows.map(formatTreatment);
 }
 
 async function getTreatment(number, db = pool) {
-  const result = await db.query(`SELECT * FROM treatments WHERE number = $1`, [
-    String(number),
-  ]);
-
+  const result = await db.query(`${TREATMENT_SELECT} WHERE t.number = $1`, [String(number)]);
   return result.rows[0] ? formatTreatment(result.rows[0]) : null;
 }
 
 async function getStaff({ studio, includeInactive = false } = {}, db = pool) {
   const result = await db.query(
     `
-    SELECT * FROM staff
-    WHERE ($2::boolean OR is_active = TRUE)
-      AND ($1::text IS NULL OR studio = $1)
-    ORDER BY id ASC
+    SELECT s.*,
+           (SELECT COALESCE(json_agg(c.name ORDER BY c.display_order), '[]'::json)
+            FROM categories c
+            WHERE c.kind = 'service' AND s.category_ids @> to_jsonb(c.id)) AS category_names
+    FROM staff s
+    WHERE ($2::boolean OR s.is_active = TRUE)
+      AND ($1::text IS NULL OR s.studio = $1)
+    ORDER BY s.id ASC
     `,
     [studio && studio !== "all" ? studio : null, includeInactive]
   );

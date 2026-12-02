@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { apiRequest } from "../api/http";
+import { useSection } from "../lib/siteContent";
 
 const CLOSED_KEY = "discountPopupClosed";
 
@@ -11,7 +12,9 @@ function wasClosed() {
   }
 }
 
+/** The promotional sign-up popup. Its words and on/off switch are in Website Management. */
 function DiscountPopup() {
+  const popup = useSection("popup");
   const [showPopup, setShowPopup] = useState(false);
   const [firstName, setFirstName] = useState("");
   const [email, setEmail] = useState("");
@@ -19,11 +22,11 @@ function DiscountPopup() {
   const [error, setError] = useState("");
 
   useEffect(() => {
-    if (wasClosed()) return;
+    if (!popup.enabled || wasClosed()) return;
 
-    const timer = setTimeout(() => setShowPopup(true), 1200);
+    const timer = setTimeout(() => setShowPopup(true), Math.max(0, Number(popup.delaySeconds) || 0) * 1000);
     return () => clearTimeout(timer);
-  }, []);
+  }, [popup.enabled, popup.delaySeconds]);
 
   const closePopup = () => {
     try {
@@ -34,8 +37,7 @@ function DiscountPopup() {
     setShowPopup(false);
   };
 
-  // The sign-up is saved so the studio can send the code. Until now the form
-  // discarded what people typed.
+  // The sign-up is saved so the studio can send the code.
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setState("sending");
@@ -58,46 +60,30 @@ function DiscountPopup() {
     }
   };
 
-  if (!showPopup) return null;
+  if (!showPopup || !popup.enabled) return null;
 
   return (
     <>
-      <div
-        className="discount-overlay"
-        id="discountOverlay"
-        onClick={closePopup}
-      ></div>
+      <div className="discount-overlay" id="discountOverlay" onClick={closePopup}></div>
 
-      <div
-        aria-labelledby="discountTitle"
-        aria-modal="true"
-        className="discount-popup"
-        id="discountPopup"
-        role="dialog"
-      >
-        <button
-          aria-label="Close"
-          className="discount-close"
-          id="discountClose"
-          onClick={closePopup}
-        >
+      <div aria-labelledby="discountTitle" aria-modal="true" className="discount-popup" id="discountPopup" role="dialog">
+        <button aria-label="Close" className="discount-close" id="discountClose" onClick={closePopup}>
           ×
         </button>
 
         <div className="discount-body">
-          <p className="discount-eyebrow">Limited Offer</p>
+          <p className="discount-eyebrow">{popup.eyebrow}</p>
 
           <h2 className="discount-title" id="discountTitle">
-            GET 10% OFF
+            {popup.titleLine1}
             <br />
-            YOUR FIRST ORDER
+            {popup.titleLine2}
           </h2>
 
           {state === "done" ? (
             <>
               <p className="discount-sub" role="status">
-                Thanks{firstName.trim() ? `, ${firstName.trim()}` : ""}! Your
-                discount code will be emailed to you shortly.
+                Thanks{firstName.trim() ? `, ${firstName.trim()}` : ""}! {popup.thanksText}
               </p>
               <button className="discount-btn" onClick={closePopup}>
                 CONTINUE
@@ -105,9 +91,7 @@ function DiscountPopup() {
             </>
           ) : (
             <>
-              <p className="discount-sub">
-                Sign up and we'll send your discount code straight to your inbox.
-              </p>
+              <p className="discount-sub">{popup.text}</p>
 
               <form className="discount-form" id="discountForm" onSubmit={handleSubmit}>
                 <input
@@ -141,16 +125,13 @@ function DiscountPopup() {
                 )}
 
                 <button className="discount-btn" type="submit" disabled={state === "sending"}>
-                  {state === "sending" ? "SENDING…" : "CLAIM DISCOUNT"}
+                  {state === "sending" ? "SENDING…" : popup.buttonText}
                 </button>
               </form>
             </>
           )}
 
-          <p className="discount-legal">
-            By signing up, you agree to receive marketing emails from Brow
-            Beauty Hub.
-          </p>
+          <p className="discount-legal">{popup.legal}</p>
         </div>
       </div>
     </>

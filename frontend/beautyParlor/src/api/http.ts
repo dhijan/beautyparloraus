@@ -47,7 +47,8 @@ export async function apiRequest<T>(
 ): Promise<T> {
   const headers: Record<string, string> = {};
 
-  if (init.body) headers["Content-Type"] = "application/json";
+  // Uploads (FormData) set their own multipart content type.
+  if (init.body && !(init.body instanceof FormData)) headers["Content-Type"] = "application/json";
 
   if (admin) {
     const token = readAdminToken();
@@ -83,4 +84,27 @@ export async function apiRequest<T>(
   }
 
   return data as T;
+}
+
+/** Downloads a file from an admin endpoint (CSV exports, backups). */
+export async function downloadAdminFile(path: string, fallbackName: string) {
+  const token = readAdminToken();
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw new ApiError(response.status, data.error || "The download could not be made.", data);
+  }
+  const disposition = response.headers.get("Content-Disposition") || "";
+  const name = /filename="?([^";]+)"?/.exec(disposition)?.[1] || fallbackName;
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 5000);
 }

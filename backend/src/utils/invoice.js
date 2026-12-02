@@ -6,8 +6,8 @@
 // quantity and price, the GST amount, and that prices include GST.
 // Orders taken while GST was off are issued as plain receipts.
 
-const { STUDIOS } = require("../db/salon-data");
-const { escapeHtml, formatMoney, totalsRows } = require("./emailTemplates");
+const { studioByKey } = require("../services/locationService");
+const { escapeHtml, formatMoney, totalsRows, addressLine } = require("./emailTemplates");
 const { formatAbn } = require("../services/shopService");
 
 function invoiceHtml(order, settings) {
@@ -19,7 +19,7 @@ function invoiceHtml(order, settings) {
     month: "long",
     year: "numeric",
   });
-  const studio = STUDIOS.find((s) => s.k === order.pickupStudio);
+  const studio = studioByKey(order.pickupStudio);
   const customer = [order.customer.firstName, order.customer.lastName].filter(Boolean).join(" ");
 
   const items = order.items
@@ -77,7 +77,7 @@ function invoiceHtml(order, settings) {
       ${escapeHtml(
         order.fulfilment === "pickup"
           ? studio?.name || "Studio"
-          : [order.customer.address, order.customer.city, order.customer.postcode].filter(Boolean).join(", ")
+          : addressLine(order)
       )}
     </div>
   </div>

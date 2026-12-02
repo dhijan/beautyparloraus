@@ -165,6 +165,8 @@ export interface TeamMember {
   role: AdminRole;
   studio: string | null;
   isActive: boolean;
+  email: string;
+  locked: boolean;
   lastLoginAt: string | null;
   createdAt: string;
 }
@@ -262,8 +264,8 @@ export function updateStaffSkills(id: string, cats: string[]) {
   return request<RosterTherapist>(`/staff/${id}/skills`, post({ cats }, "PATCH"));
 }
 
-export function getTreatments() {
-  return request<Treatment[]>("/treatments");
+export function getTreatments(archived = false) {
+  return request<Treatment[]>(`/treatments${archived ? "?archived=1" : ""}`);
 }
 
 export function updateTreatment(
@@ -275,6 +277,11 @@ export function updateTreatment(
     title?: string;
     label?: string;
     description?: string;
+    categoryId?: number;
+    imageUrl?: string;
+    locations?: string[];
+    displayOrder?: number;
+    archived?: boolean;
   }
 ) {
   return request<Treatment>(`/treatments/${number}`, post(body, "PATCH"));
@@ -282,7 +289,10 @@ export function updateTreatment(
 
 export function createTreatment(body: {
   title: string;
-  label: string;
+  label?: string;
+  categoryId?: number;
+  imageUrl?: string;
+  locations?: string[];
   dur: number;
   price: number;
   description: string;
@@ -333,7 +343,7 @@ export function getItemHistory(id: string, studio: string) {
 
 export function adjustStock(
   id: string,
-  body: { studio: string; qty: number; kind: string; note?: string }
+  body: { studio: string; qty: number; kind: string; note?: string; unitPrice?: number }
 ) {
   return request<{ delta: number; after: number }>(`/inventory/${id}/move`, post(body));
 }
@@ -376,13 +386,14 @@ export function createTeamMember(body: {
   role: AdminRole;
   studio: string | null;
   password: string;
+  email?: string;
 }) {
   return adminRequest<TeamMember>("/users", post(body));
 }
 
 export function updateTeamMember(
   id: number,
-  body: Partial<{ name: string; role: AdminRole; studio: string | null; isActive: boolean; password: string }>
+  body: Partial<{ name: string; role: AdminRole; studio: string | null; isActive: boolean; password: string; email: string; unlock: boolean }>
 ) {
   return adminRequest<TeamMember>(`/users/${id}`, post(body, "PATCH"));
 }

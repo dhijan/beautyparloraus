@@ -97,6 +97,41 @@ async function main() {
   const products = loadSql(path.join(__dirname, "..", "src", "db", "products.sql"));
   assert.ok(!/^\s*(DELETE|TRUNCATE|ALTER SEQUENCE)\b/im.test(products), "product seed must be insert-only");
 
+  // Every email renders, carries the reference, and escapes customer text.
+  {
+    const { bookingTemplate, SUBJECTS } = require("../src/utils/bookingEmails");
+    const t = require("../src/utils/emailTemplates");
+    const booking = {
+      ref: "BBH-ABCD2345", studio: "R", date: "2026-12-10", time: "10:00", dur: 40, price: 99,
+      amountPaid: 19.8, amountRefunded: 0, balanceDue: 79.2, status: "confirmed",
+      name: "<script>alert(1)</script> Ann", email: "a@example.com",
+      items: [{ title: "Brow <b>Lamination</b>", dur: 40, price: 99 }],
+    };
+    for (const kind of Object.keys(SUBJECTS)) {
+      const email = bookingTemplate(kind, booking, { refundCents: 1980, forfeitedCents: 0 });
+      assert.ok(email.subject.includes("BBH-ABCD2345"), kind);
+      assert.ok(!email.html.includes("<script>alert"), `${kind} must escape the name`);
+      assert.ok(email.html.includes("&lt;b&gt;Lamination"), `${kind} must escape treatment titles`);
+    }
+    assert.ok(bookingTemplate("deposit_paid", booking).html.includes("$79.20"), "balance shown");
+    const order = {
+      id: 1, orderNumber: "BBH-SORDER01", customer: { firstName: "<i>Sam</i>", email: "s@example.com" },
+      items: [{ name: "Gel", qty: 2, price: 25 }], subtotal: 50, discountAmount: 0, deliveryFee: 9.95,
+      total: 59.95, gstRegistered: false, fulfilment: "delivery", shippingMethod: "standard", shippingEta: "3–7 business days",
+      deliveryAddress: { street: "1 King St", unit: "4", suburb: "Newtown", state: "NSW", postcode: "2042", country: "Australia", instructions: "" },
+      status: "shipped", courier: "Australia Post", trackingNumber: "AP123", trackingUrl: "https://auspost.com.au/t/AP123",
+      paymentStatus: "paid", amountRefunded: 0,
+    };
+    const received = t.orderReceivedTemplate(order, { settings: { businessName: "Brow Beauty Hub", abn: "" }, invoiceUrl: "https://x/inv" });
+    assert.ok(received.subject.includes("BBH-SORDER01") && received.html.includes("4/1 King St"));
+    assert.ok(!received.html.includes("<i>Sam</i>"), "order names escaped");
+    const shipped = t.orderStatusTemplate(order);
+    assert.ok(shipped.html.includes("AP123") && shipped.html.includes("Australia Post") && shipped.html.includes("Track your parcel"));
+    assert.ok(t.orderRefundTemplate({ ...order, amountRefunded: 59.95, paymentStatus: "refunded" }).html.includes("$59.95"));
+    assert.ok(t.passwordResetTemplate({ name: "Ann", link: "https://x/reset?token=abc", minutes: 60 }).html.includes("reset?token=abc"));
+    console.log("email templates OK");
+  }
+
   console.log("unit tests passed");
 }
 

@@ -5,3 +5,5 @@ node_modules/
 coverage/
 *.log
 *.dump
+# Uploaded pictures and videos (local development). In Docker they live in a volume.
+media/

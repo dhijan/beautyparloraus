@@ -83,6 +83,18 @@ export function logoutAdmin() {
 
 /** What each role may open in the console. Mirrors the server's checks. */
 export const CAN = {
+  dashboard: ["owner", "manager", "staff"],
+  bookings: ["owner", "manager", "staff"],
+  account: ["owner", "manager", "staff"],
+  staffManage: ["owner", "manager"],
+  productCategories: ["owner"],
+  serviceCategories: ["owner"],
+  website: ["owner"],
+  media: ["owner"],
+  offers: ["owner"],
+  reviews: ["owner"],
+  settings: ["owner"],
+  backup: ["owner"],
   diary: ["owner", "manager", "staff"],
   requests: ["owner", "manager", "staff"],
   clients: ["owner", "manager", "staff"],

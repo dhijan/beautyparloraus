@@ -15,6 +15,12 @@ const homepageRoutes = require("./routes/homepageRoutes");
 const bookingRoutes = require("./routes/bookingRoutes");
 const studioRoutes = require("./routes/studioRoutes");
 const signupRoutes = require("./routes/signupRoutes");
+const categoryRoutes = require("./routes/categoryRoutes");
+const mediaRoutes = require("./routes/mediaRoutes");
+const contentRoutes = require("./routes/contentRoutes");
+const businessRoutes = require("./routes/businessRoutes");
+const mediaStorage = require("./services/mediaStorage");
+const pool = require("./config/db");
 
 const { stripeWebhook } = require("./controllers/orderController");
 
@@ -34,6 +40,27 @@ app.post(
   stripeWebhook
 );
 
+// Uploaded pictures and videos (local storage). File names are random and
+// never reused, so browsers may cache them for a year. nosniff stops a file
+// ever being treated as anything but its stored type.
+app.use(
+  "/media",
+  helmet.crossOriginResourcePolicy({ policy: "cross-origin" }),
+  express.static(mediaStorage.MEDIA_DIR, {
+    index: false,
+    dotfiles: "deny",
+    fallthrough: false,
+    immutable: true,
+    maxAge: "365d",
+    setHeaders: (res) => {
+      res.set("X-Content-Type-Options", "nosniff");
+      // No scripts can ever run from an uploaded file; the browser's own
+      // picture and video viewer may still style itself.
+      res.set("Content-Security-Policy", "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; sandbox");
+    },
+  })
+);
+
 // FRONTEND_URL takes a comma-separated list so the built app and a local Vite
 // dev server can both talk to the same API without editing this file.
 const allowedOrigins = (process.env.FRONTEND_URL || "http://localhost:5173")
@@ -44,18 +71,19 @@ const allowedOrigins = (process.env.FRONTEND_URL || "http://localhost:5173")
 app.use(
   cors({
     origin: allowedOrigins,
-    methods: ["GET", "POST", "PATCH", "DELETE"],
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
     allowedHeaders: ["Content-Type", "Authorization"],
   })
 );
 
-app.use(express.json({ limit: "100kb" }));
+// Website content sections can be a few hundred kilobytes of text.
+app.use(express.json({ limit: "1mb" }));
 
 app.use(
   "/api",
   rateLimit({
     windowMs: 15 * 60 * 1000,
-    max: Number(process.env.RATE_LIMIT_MAX || 600),
+    max: Number(process.env.RATE_LIMIT_MAX || 900),
     standardHeaders: true,
     legacyHeaders: false,
     message: {
@@ -70,14 +98,26 @@ app.get("/", (req, res) => {
   });
 });
 
-app.get("/api/health", (req, res) => {
-  res.json({ ok: true });
+// Used by Docker and uptime monitors: the database answers and uploads can be
+// saved.
+app.get("/api/health", async (req, res) => {
+  try {
+    await pool.query("SELECT 1");
+    await mediaStorage.checkWritable();
+    res.json({ ok: true });
+  } catch (error) {
+    res.status(503).json({ ok: false, error: "Not ready" });
+  }
 });
 
 app.use("/api/admin", adminRoutes);
 app.use("/api/booking", bookingRoutes);
 app.use("/api/studio", studioRoutes);
 app.use("/api/products", productRoutes);
+app.use("/api/categories", categoryRoutes);
+app.use("/api/media", mediaRoutes);
+app.use("/api/content", contentRoutes);
+app.use("/api/business", businessRoutes);
 app.use("/api/reviews", reviewRoutes);
 app.use("/api/homepage", homepageRoutes);
 app.use("/api/signups", signupRoutes);

@@ -1,59 +1,61 @@
 import { Link } from "react-router-dom";
-import logo from "../assets/images/logo.png";
+import defaultLogo from "../assets/images/logo.png";
+import { useLocations, useSection } from "../lib/siteContent";
+import { mediaUrl } from "../lib/media";
+import SmartLink from "./SmartLink";
 
 function Footer() {
+  const global = useSection("global");
+  const locations = useLocations();
+
+  // One line per phone number, so the two Hurstville studios share a line.
+  const phones = locations.reduce<{ phone: string; tel: string; names: string[] }[]>((list, l) => {
+    if (!l.phone) return list;
+    const found = list.find((p) => p.tel === l.tel);
+    const name = l.short.replace(/\s*(L\d|Level \d)$/i, "");
+    if (found) {
+      if (!found.names.includes(name)) found.names.push(name);
+    } else list.push({ phone: l.phone, tel: l.tel, names: [name] });
+    return list;
+  }, []);
+
+  const socials = [
+    { label: "Instagram", icon: "fa-instagram", href: global.socials.instagram },
+    { label: "Facebook", icon: "fa-facebook-f", href: global.socials.facebook },
+    { label: "TikTok", icon: "fa-tiktok", href: global.socials.tiktok },
+  ].filter((s) => s.href);
+
   return (
     <footer className="bbh-footer">
       <div className="bbh-section">
         <div className="bbh-footer-grid">
           <div>
             <Link to="/">
-              <img src={logo} alt="Brow Beauty Hub" />
+              <img src={global.logoUrl ? mediaUrl(global.logoUrl) : defaultLogo} alt={global.businessName} />
             </Link>
 
             <p>
-              Expert brow &amp; lash treatments, advanced skin care and premium
-              beauty services across Sydney.
+              {global.footerText}
               <br />
-              Mon–Sat 9am–7pm · Sun 10am–5pm
+              {global.footerHours}
             </p>
 
             <div className="bbh-socials">
-              <a
-                aria-label="Instagram"
-                href="https://www.instagram.com/eyebrowbeautyhub/"
-                rel="noopener noreferrer"
-                target="_blank"
-              >
-                <i className="fa-brands fa-instagram"></i>
-              </a>
-
-              <a
-                aria-label="Facebook"
-                href="https://www.facebook.com/eyebrowbeautyhub/"
-                rel="noopener noreferrer"
-                target="_blank"
-              >
-                <i className="fa-brands fa-facebook-f"></i>
-              </a>
-
-              <a
-                aria-label="TikTok"
-                href="https://www.tiktok.com/tag/browbeautyhub"
-                rel="noopener noreferrer"
-                target="_blank"
-              >
-                <i className="fa-brands fa-tiktok"></i>
-              </a>
+              {socials.map((s) => (
+                <a key={s.label} aria-label={s.label} href={s.href} rel="noopener noreferrer" target="_blank">
+                  <i className={`fa-brands ${s.icon}`}></i>
+                </a>
+              ))}
             </div>
           </div>
 
           <div className="bbh-footer-col">
             <span className="bbh-eyebrow">Services</span>
-            <Link to="/services">Threading</Link>
-            <Link to="/services">Eyelash extensions</Link>
-            <Link to="/services">Facials</Link>
-            <Link to="/services">Waxing</Link>
+            {global.footerServiceLinks.map((l, i) => (
+              <SmartLink key={`${l.text}-${i}`} to={l.link}>
+                {l.text}
+              </SmartLink>
+            ))}
           </div>
 
           <div className="bbh-footer-col">
@@ -62,24 +64,32 @@ function Footer() {
             <Link to="/lookbook">Lookbook</Link>
             <Link to="/locations">Locations</Link>
             <Link to="/shop">Shop</Link>
+            <Link to="/faq">FAQ</Link>
           </div>
 
           <div className="bbh-footer-col">
             <span className="bbh-eyebrow">Contact</span>
-            <a href="tel:0426962461">0426 962 461 — Roselands</a>
-            <a href="tel:0414205503">0414 205 503 — Hurstville</a>
-            <a href="tel:0284170814">02 8417 0814 — Hornsby</a>
-            <a href="mailto:eyebrowbeautyhub@gmail.com">
-              eyebrowbeautyhub@gmail.com
-            </a>
+            {phones.map((p) => (
+              <a key={p.tel} href={`tel:${p.tel}`}>
+                {p.phone} — {p.names.join(" & ")}
+              </a>
+            ))}
+            <a href={`mailto:${global.email}`}>{global.email}</a>
             <Link to="/book">Book an appointment</Link>
             <Link to="/manage">Manage a booking</Link>
           </div>
         </div>
 
         <div className="bbh-footer-bottom">
-          <span>© 2026 Brow Beauty Hub</span>
-          <span>Precision brows. Flawless results.</span>
+          <span>{global.copyright}</span>
+          <span className="bbh-footer-legal">
+            <Link to="/policies/privacy">Privacy</Link>
+            <Link to="/policies/terms">Terms</Link>
+            <Link to="/policies/delivery">Delivery</Link>
+            <Link to="/policies/refund">Refunds</Link>
+            <Link to="/policies/cancellation">Cancellations</Link>
+          </span>
+          <span>{global.footerTagline}</span>
         </div>
       </div>
     </footer>

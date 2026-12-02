@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { Link, NavLink } from "react-router-dom";
-import logo from "../assets/images/logo.png";
-import { BIZ } from "../data/salonData";
+import defaultLogo from "../assets/images/logo.png";
 import { useCart } from "../lib/cart";
+import { useSection } from "../lib/siteContent";
+import { mediaUrl } from "../lib/media";
 
 const LINKS = [
   { to: "/services", label: "Services" },
@@ -16,6 +17,9 @@ function Navbar() {
   const [menuOpen, setMenuOpen] = useState(false);
   const close = () => setMenuOpen(false);
   const cart = useCart();
+  const global = useSection("global");
+  const logo = global.logoUrl ? mediaUrl(global.logoUrl) : defaultLogo;
+  const tel = `tel:${global.phone.replace(/[^\d+]/g, "")}`;
 
   // Never leave the body scroll-locked, even if the drawer unmounts open.
   useEffect(() => {
@@ -30,8 +34,8 @@ function Navbar() {
       <nav className={`bbh-nav ${menuOpen ? "open" : ""}`}>
         <div className="bbh-nav-top">
           <Link to="/" className="bbh-brand" onClick={close}>
-            <img src={logo} alt="Brow Beauty Hub" />
-            <span>Brow Beauty Hub</span>
+            <img src={logo} alt={global.businessName} />
+            <span>{global.businessName}</span>
           </Link>
 
           <button
@@ -86,7 +90,7 @@ function Navbar() {
             Manage booking
           </Link>
 
-          <a href={BIZ.tel}>{BIZ.phone}</a>
+          <a href={tel}>{global.phone}</a>
         </div>
       </nav>
     </header>

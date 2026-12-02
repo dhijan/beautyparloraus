@@ -54,6 +54,14 @@ async function call(method, path, { body, token, headers = {} } = {}) {
   return { status: response.status, data };
 }
 
+async function upload(path, token, files, fields = {}) {
+  const form = new FormData();
+  for (const [name, bytes, type] of files) form.append("files", new Blob([bytes], { type }), name);
+  for (const [k, v] of Object.entries(fields)) form.append(k, v);
+  const response = await fetch(`${base}${path}`, { method: "POST", headers: { Authorization: `Bearer ${token}` }, body: form });
+  return { status: response.status, data: await response.json().catch(() => null) };
+}
+
 async function step(name, fn) {
   try {
     await fn();
@@ -165,6 +173,9 @@ async function main() {
     assert.equal(legacy.status, 401, "legacy admin key must be off by default");
   });
 
+  // With Stripe on, guests must pay online unless the owner allows paying in
+  // the studio. The original booking checks use pay-in-studio.
+  await call("PATCH", "/api/business/settings", { token: owner, body: { allowPayInStore: true } });
   const config = (await call("GET", "/api/booking/config")).data;
   const staff = (await pool.query(`SELECT * FROM staff WHERE id = 's1'`)).rows[0];
   const simran = { ...staff, hours: staff.hours, cats: staff.cats };
@@ -181,6 +192,7 @@ async function main() {
     name: "Test Guest",
     phone: "0412 345 678",
     email: "guest@example.com",
+    paymentOption: "in_store",
   };
 
   let booking;
@@ -281,7 +293,13 @@ async function main() {
       [tint.number, late]
     );
     // 23:00 tomorrow is always within 48h; force inside the window by setting cutoff high.
-    process.env.BOOKING_CHANGE_CUTOFF_HOURS = "72";
+    await pool.query(
+      `UPDATE bookings SET amount_paid = 4, online_amount = 4, payment_option = 'deposit', payment_status = 'deposit_paid' WHERE ref = 'BBH-LATE2345'`
+    );
+    await call("PATCH", "/api/business/settings", {
+      token: owner,
+      body: { bookingChangeCutoffHours: 72, refundWindowHours: 72 },
+    });
     const move = await call("PATCH", "/api/booking/BBH-LATE2345", {
       body: { date: addDays(today.date, 5), time: "10:00" },
       headers: { "X-Forwarded-For": "10.0.4.1" },
@@ -292,7 +310,11 @@ async function main() {
     });
     assert.equal(cancel.status, 200);
     assert.equal(cancel.data.depositForfeited, true);
-    process.env.BOOKING_CHANGE_CUTOFF_HOURS = "24";
+    assert.equal(cancel.data.refunded, 0, "late cancellation keeps the deposit");
+    await call("PATCH", "/api/business/settings", {
+      token: owner,
+      body: { bookingChangeCutoffHours: 24, refundWindowHours: 24 },
+    });
   });
 
   let manager;
@@ -445,7 +467,7 @@ async function main() {
     assert.equal(await postWebhook(event("cs_test_ok1", id, 4600)), 200);
     assert.equal(await postWebhook(event("cs_test_ok1", id, 4600)), 200);
     const row = (await pool.query(`SELECT status, email, paid_at FROM orders WHERE id = $1`, [id])).rows[0];
-    assert.equal(row.status, "confirmed");
+    assert.equal(row.status, "payment_received");
     assert.equal(row.email, "pat@example.com");
     assert.ok(row.paid_at);
 
@@ -546,6 +568,13 @@ async function main() {
   /* ----------------------------------------------------- online store */
 
   const cartKey = "cart-test-key-0001-abcdef";
+  const shopper = {
+    customer: { firstName: "Sam", lastName: "Shopper", email: "sam@example.com", phone: "0400 000 000" },
+  };
+  const deliverTo = {
+    ...shopper,
+    address: { street: "1 Test Street", unit: "4", suburb: "Roselands", state: "NSW", postcode: "2196", country: "Australia", instructions: "Leave at reception" },
+  };
   let storeOrder;
   let stockBefore;
 
@@ -637,6 +666,7 @@ async function main() {
       pickupStudio: "R",
       discountCode: "SAVE10",
       checkoutKey: cartKey,
+      ...shopper,
     };
     const first = await call("POST", "/api/checkout", { body, headers: { "X-Forwarded-For": "10.9.0.1" } });
     assert.equal(first.status, 201, JSON.stringify(first.data));
@@ -682,7 +712,7 @@ async function main() {
     assert.equal(await postWebhook(paidEvent("evt_store_paid_2", storeOrder)), 200, "new event, same session");
 
     const row = (await pool.query(`SELECT * FROM orders WHERE id = $1`, [storeOrder.id])).rows[0];
-    assert.equal(row.status, "confirmed");
+    assert.equal(row.status, "payment_received");
     assert.equal(row.payment_status, "paid");
     assert.equal(row.email, "sam@example.com");
     assert.ok(row.stock_deducted_at);
@@ -752,7 +782,7 @@ async function main() {
     assert.equal(Math.round(Number(row.amount_refunded) * 100), totalCents);
     const manual = await call("PATCH", `/api/orders/admin/${storeOrder.id}/status`, {
       token: owner,
-      body: { status: "completed" },
+      body: { status: "processing" },
     });
     assert.equal(manual.status, 409, "refunded orders are not re-opened by hand");
   });
@@ -760,7 +790,7 @@ async function main() {
   await step("store: cancelled, failed and expired checkouts are closed and never fulfilled", async () => {
     const makeOrder = async (key, ip) => {
       const res = await call("POST", "/api/checkout", {
-        body: { items: [{ id: 2, qty: 1 }], fulfilment: "delivery", checkoutKey: key },
+        body: { items: [{ id: 2, qty: 1 }], fulfilment: "delivery", checkoutKey: key, ...deliverTo },
         headers: { "X-Forwarded-For": ip },
       });
       assert.equal(res.status, 201, JSON.stringify(res.data));
@@ -781,7 +811,7 @@ async function main() {
     });
     assert.equal(cancel.status, 200, JSON.stringify(cancel.data));
     const afterCancel = (await pool.query(`SELECT status FROM orders WHERE id = $1`, [cancelled.id])).rows[0];
-    assert.ok(["expired", "confirmed", "payment_review"].includes(afterCancel.status));
+    assert.ok(["expired", "payment_received", "payment_review"].includes(afterCancel.status));
 
     // Bank-debit style payment that later fails.
     const failing = await makeOrder("failed-key-0000000001", "10.9.1.2");
@@ -820,18 +850,605 @@ async function main() {
   await step("store: a changed cart replaces its open checkout instead of adding a second order", async () => {
     const key = "change-key-0000000001";
     const first = await call("POST", "/api/checkout", {
-      body: { items: [{ id: 2, qty: 1 }], fulfilment: "pickup", pickupStudio: "H2", checkoutKey: key },
+      body: { items: [{ id: 2, qty: 1 }], fulfilment: "pickup", pickupStudio: "H2", checkoutKey: key, ...shopper },
       headers: { "X-Forwarded-For": "10.9.2.1" },
     });
     await pool.query(`UPDATE orders SET stripe_session_id = 'cs_test_change_1' WHERE order_number = $1`, [first.data.orderNumber]);
     const second = await call("POST", "/api/checkout", {
-      body: { items: [{ id: 2, qty: 2 }], fulfilment: "pickup", pickupStudio: "H2", checkoutKey: key },
+      body: { items: [{ id: 2, qty: 2 }], fulfilment: "pickup", pickupStudio: "H2", checkoutKey: key, ...shopper },
       headers: { "X-Forwarded-For": "10.9.2.1" },
     });
     assert.equal(second.status, 201, JSON.stringify(second.data));
     assert.notEqual(second.data.orderNumber, first.data.orderNumber);
     const rows = await pool.query(`SELECT status FROM orders WHERE checkout_key = $1 ORDER BY id`, [key]);
     assert.deepEqual(rows.rows.map((r) => r.status), ["expired", "awaiting_payment"]);
+  });
+
+  /* ------------------------------------------------ upgrade features */
+
+  const sharp = require("sharp");
+  const { expireBookingHolds } = require("../src/services/jobs");
+  let ip = 0;
+  const nextIp = () => `10.20.${Math.floor(ip / 250)}.${(ip++ % 250) + 1}`;
+  const book = (body) => call("POST", "/api/booking", { body, headers: { "X-Forwarded-For": nextIp() } });
+  const checkout = (body) => call("POST", "/api/checkout", { body, headers: { "X-Forwarded-For": nextIp() } });
+  async function openSlots(studio, d, treatments, staffId) {
+    const r = await call("GET", `/api/booking/slots?studio=${studio}&date=${d}&treatments=${treatments.join(",")}&staff=${staffId}`);
+    return r.data.slots.filter((s) => s.ok).map((s) => s.time);
+  }
+  const bookingRow = async (ref) => (await pool.query(`SELECT * FROM bookings WHERE ref = $1`, [ref])).rows[0];
+  const paidSession = (id, sessionId, ref, cents, pi) => ({
+    id,
+    type: "checkout.session.completed",
+    data: {
+      object: {
+        id: sessionId,
+        payment_status: "paid",
+        amount_total: cents,
+        currency: "aud",
+        payment_intent: pi,
+        metadata: { kind: "booking_payment", bookingRef: ref },
+      },
+    },
+  });
+
+  let browCategory;
+  let lashLift;
+  let media;
+  let media2;
+  let gel;
+  let gelDark;
+  let paidGelOrder;
+  let staffR;
+
+  await step("categories: owner adds product and service categories; renaming keeps qualifications", async () => {
+    const pc = await call("POST", "/api/categories/admin", {
+      token: owner,
+      body: { kind: "product", name: "Gift Sets", description: "Bundles for gifting" },
+    });
+    assert.equal(pc.status, 201, JSON.stringify(pc.data));
+    const sc = await call("POST", "/api/categories/admin", { token: owner, body: { kind: "service", name: "Threading" } });
+    assert.equal(sc.status, 201, JSON.stringify(sc.data));
+    const dup = await call("POST", "/api/categories/admin", { token: owner, body: { kind: "service", name: "threading" } });
+    assert.equal(dup.status, 409);
+    assert.equal(
+      (await call("POST", "/api/categories/admin", { token: manager, body: { kind: "product", name: "Nope" } })).status,
+      403
+    );
+
+    const all = (await call("GET", "/api/categories/admin", { token: owner })).data;
+    browCategory = all.find((c) => c.kind === "product" && c.slug === "brow");
+    lashLift = all.find((c) => c.kind === "service" && c.name === "LASH LIFT");
+    assert.ok(browCategory && lashLift);
+
+    const aleenaBefore = (await call("GET", "/api/booking/config")).data.staff.find((s) => s.id === "s3");
+    assert.ok(aleenaBefore.categoryIds.includes(lashLift.id));
+    const renamed = await call("PATCH", `/api/categories/admin/${lashLift.id}`, { token: owner, body: { name: "Lash Lifts" } });
+    assert.equal(renamed.status, 200, JSON.stringify(renamed.data));
+
+    const cfg = (await call("GET", "/api/booking/config")).data;
+    const aleena = cfg.staff.find((s) => s.id === "s3");
+    assert.ok(aleena.categoryIds.includes(lashLift.id), "qualification kept after rename");
+    assert.ok(aleena.cats.includes("Lash Lifts"));
+    const liftTreatment = cfg.treatments.find((t) => t.categoryId === lashLift.id);
+    assert.equal(liftTreatment.label, "Lash Lifts");
+    const { date: d } = workingDay({ ...aleena, hours: (await pool.query(`SELECT hours FROM staff WHERE id = 's3'`)).rows[0].hours }, 2);
+    const slots = await call("GET", `/api/booking/slots?studio=H2&date=${d}&treatments=${liftTreatment.number}&staff=s3`);
+    assert.equal(slots.status, 200, JSON.stringify(slots.data));
+    assert.ok(slots.data.staff.some((s) => s.id === "s3"), "still bookable with Aleena after the rename");
+
+    const archive = await call("POST", `/api/categories/admin/${lashLift.id}/archive`, { token: owner, body: { archived: true } });
+    assert.equal(archive.status, 409, "a category with services cannot be archived");
+    const publicCats = (await call("GET", "/api/categories?kind=product")).data;
+    assert.ok(!publicCats.some((c) => c.name === "Gift Sets"), "empty categories stay off the shop");
+  });
+
+  await step("media: uploads are checked by content, optimised, and served safely", async () => {
+    const png = await sharp({ create: { width: 3000, height: 1600, channels: 3, background: "#cba37c" } }).png().toBuffer();
+    const up = await upload("/api/media", owner, [["brow-gel.png", png, "image/png"]], { folder: "products", altText: "Brow gel" });
+    assert.equal(up.status, 201, JSON.stringify(up.data));
+    media = up.data.media[0];
+    assert.ok(media.width <= 2400 && media.height <= 2400, "large pictures are scaled down");
+    assert.match(media.url, /^\/media\/\d{4}\/\d{2}\/[a-f0-9]{24}\.png$/);
+
+    const jpeg = await sharp({ create: { width: 800, height: 800, channels: 3, background: "#17140f" } }).jpeg().toBuffer();
+    media2 = (await upload("/api/media", owner, [["new-photo.jpg", jpeg, "image/jpeg"]])).data.media[0];
+    assert.ok(media2);
+
+    const fake = await upload("/api/media", owner, [["evil.jpg", Buffer.from("<script>alert(1)</script>"), "image/jpeg"]]);
+    assert.equal(fake.status, 415, "a text file named .jpg is refused");
+    const svg = await upload("/api/media", owner, [["logo.svg", Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>'), "image/svg+xml"]]);
+    assert.equal(svg.status, 415, "SVG (which can carry script) is refused");
+    const truncated = await upload("/api/media", owner, [["broken.png", png.subarray(0, 200), "image/png"]]);
+    assert.equal(truncated.status, 415, "a damaged picture is refused");
+    assert.equal((await upload("/api/media", manager, [["x.png", png, "image/png"]])).status, 403);
+
+    const served = await fetch(`${base}${media.url}`);
+    assert.equal(served.status, 200);
+    assert.equal(served.headers.get("content-type"), "image/png");
+    assert.equal(served.headers.get("x-content-type-options"), "nosniff");
+    const list = await call("GET", "/api/media?folder=products", { token: owner });
+    assert.ok(list.data.items.some((m) => m.id === media.id));
+  });
+
+  await step("products: owner adds a product with pictures, variants and stock; the shop shows it", async () => {
+    const made = await call("POST", "/api/products/admin", {
+      token: owner,
+      body: {
+        variantGroup: "Studio Brow Gel",
+        variantLabel: "Clear",
+        categoryId: browCategory.id,
+        desc: "Holds brows in place all day.",
+        price: 30,
+        salePrice: 25,
+        sku: "BG-CLR",
+        images: [{ url: media.url, altText: "Brow gel", isPrimary: true }],
+        stock: { mode: "new", opening: { R: 25 } },
+        lowStockThreshold: 5,
+        isFeatured: true,
+      },
+    });
+    assert.equal(made.status, 201, JSON.stringify(made.data));
+    gel = made.data;
+    assert.equal(gel.name, "Studio Brow Gel - Clear");
+    assert.equal(gel.totalStock, 25);
+    assert.equal(gel.lowStockThreshold, 5);
+
+    const dark = await call("POST", "/api/products/admin", {
+      token: owner,
+      body: { variantGroup: "Studio Brow Gel", variantLabel: "Dark Brown", categoryId: browCategory.id, desc: "Tinted.", price: 30, stock: { mode: "new", opening: {} } },
+    });
+    assert.equal(dark.status, 201, JSON.stringify(dark.data));
+    gelDark = dark.data;
+
+    const shop = (await call("GET", "/api/products")).data;
+    const listed = shop.find((p) => p.id === gel.id);
+    assert.equal(listed.imageUrl, media.url);
+    assert.equal(listed.currentPrice, 25, "the sale price is what customers pay");
+    assert.equal(listed.stock, 25);
+    const detail = (await call("GET", `/api/products/${gel.id}`)).data;
+    assert.equal(detail.variants.length, 2);
+    assert.equal(detail.variants.find((v) => v.id === gelDark.id).inStock, false, "out-of-stock variant is flagged");
+    assert.ok((await call("GET", "/api/products?featured=1")).data.some((p) => p.id === gel.id));
+
+    const edited = await call("PATCH", `/api/products/admin/${gel.id}`, {
+      token: owner,
+      body: { desc: "New description.", images: [{ url: media2.url, isPrimary: true }, { url: media.url }] },
+    });
+    assert.equal(edited.status, 200, JSON.stringify(edited.data));
+    const again = (await call("GET", `/api/products/${gel.id}`)).data;
+    assert.equal(again.desc, "New description.");
+    assert.equal(again.imageUrl, media2.url);
+    assert.equal(again.images.length, 2);
+
+    assert.equal((await call("PATCH", `/api/products/admin/${gel.id}`, { token: owner, body: { salePrice: 40 } })).status, 400);
+    assert.equal(
+      (await call("PATCH", `/api/products/admin/${gel.id}`, { token: owner, body: { images: [{ url: "javascript:alert(1)" }] } })).status,
+      400
+    );
+
+    const inUse = await call("DELETE", `/api/media/${media2.id}`, { token: owner });
+    assert.equal(inUse.status, 409, "a picture used by a product cannot be deleted");
+    assert.ok(inUse.data.usage.some((u) => u.includes("Studio Brow Gel")));
+
+    const sold = await call("DELETE", "/api/products/admin/1", { token: owner });
+    assert.equal(sold.data.archived, true, "a product with past orders is archived, not deleted");
+    assert.ok(!(await call("GET", "/api/products")).data.some((p) => p.id === 1));
+    await call("POST", "/api/products/admin/1/archive", { token: owner, body: { archived: false } });
+    await call("PATCH", "/api/products/admin/1", { token: owner, body: { isActive: true } });
+
+    const csv = await fetch(`${base}/api/products/admin/export.csv`, { headers: { Authorization: `Bearer ${owner}` } });
+    assert.equal(csv.status, 200);
+    assert.ok((await csv.text()).includes("Studio Brow Gel - Clear"));
+  });
+
+  await step("stock: checkout reserves units, payment deducts them once, a failed payment releases them", async () => {
+    await call("PATCH", "/api/shop/admin/settings", {
+      token: owner,
+      body: { expressEnabled: true, expressFee: 19.95, shippingRegions: ["NSW", "ACT", "VIC"] },
+    });
+    const far = await call("POST", "/api/checkout/quote", {
+      body: { items: [{ id: gel.id, qty: 1 }], fulfilment: "delivery", address: { state: "WA" } },
+    });
+    assert.equal(far.status, 400, "delivery outside the shipping regions is refused");
+    const express = await call("POST", "/api/checkout/quote", {
+      body: { items: [{ id: gel.id, qty: 1 }], fulfilment: "delivery", shippingMethod: "express", address: { state: "NSW" } },
+    });
+    assert.equal(express.data.delivery, 19.95);
+
+    const missing = await checkout({ items: [{ id: gel.id, qty: 2 }], fulfilment: "delivery", ...shopper });
+    assert.equal(missing.status, 400, "delivery needs an address");
+
+    const res = await checkout({
+      items: [{ id: gel.id, qty: 2 }],
+      fulfilment: "delivery",
+      shippingMethod: "standard",
+      checkoutKey: "stock-key-000000000001",
+      ...deliverTo,
+    });
+    assert.equal(res.status, 201, JSON.stringify(res.data));
+    await pool.query(`UPDATE orders SET stripe_session_id = 'cs_test_gel_paid' WHERE order_number = $1`, [res.data.orderNumber]);
+    paidGelOrder = (await pool.query(`SELECT * FROM orders WHERE order_number = $1`, [res.data.orderNumber])).rows[0];
+    assert.equal(paidGelOrder.unit, "4");
+    assert.equal(paidGelOrder.state, "NSW");
+    assert.equal(paidGelOrder.delivery_instructions, "Leave at reception");
+    assert.equal(Number(paidGelOrder.subtotal), 50, "two at the $25 sale price");
+
+    const reserved = (await call("GET", `/api/products/${gel.id}`)).data;
+    assert.equal(reserved.stock, 23, "two units are held while the customer pays");
+    const shelf = async () => Number((await pool.query(`SELECT stock FROM inventory_items WHERE id = $1`, [gel.inventoryItemId])).rows[0].stock.R);
+    assert.equal(await shelf(), 25, "nothing leaves the shelf before payment");
+
+    const paid = {
+      id: "evt_gel_paid",
+      type: "checkout.session.completed",
+      data: {
+        object: {
+          id: "cs_test_gel_paid",
+          payment_status: "paid",
+          amount_total: Math.round(Number(paidGelOrder.total) * 100),
+          currency: "aud",
+          payment_intent: "pi_gel",
+          metadata: { kind: "shop_order", orderId: String(paidGelOrder.id) },
+          customer_details: { email: "sam@example.com" },
+        },
+      },
+    };
+    assert.equal(await postWebhook(paid), 200);
+    assert.equal(await postWebhook({ ...paid, id: "evt_gel_paid_retry" }), 200);
+    assert.equal(await shelf(), 23, "25 - 2 = 23, deducted exactly once");
+    const res2 = (await pool.query(`SELECT status FROM stock_reservations WHERE order_id = $1`, [paidGelOrder.id])).rows;
+    assert.deepEqual(res2.map((r) => r.status), ["consumed"]);
+
+    const fail = await checkout({ items: [{ id: gel.id, qty: 3 }], fulfilment: "pickup", pickupStudio: "R", checkoutKey: "stock-key-000000000002", ...shopper });
+    assert.equal(fail.status, 201, JSON.stringify(fail.data));
+    await pool.query(`UPDATE orders SET stripe_session_id = 'cs_test_gel_fail' WHERE order_number = $1`, [fail.data.orderNumber]);
+    const failRow = (await pool.query(`SELECT id FROM orders WHERE order_number = $1`, [fail.data.orderNumber])).rows[0];
+    assert.equal((await call("GET", `/api/products/${gel.id}`)).data.stock, 20);
+    await postWebhook({
+      id: "evt_gel_failed",
+      type: "checkout.session.async_payment_failed",
+      data: { object: { id: "cs_test_gel_fail", payment_status: "unpaid", metadata: { kind: "shop_order", orderId: String(failRow.id) } } },
+    });
+    assert.equal(await shelf(), 23, "a failed payment takes nothing off the shelf");
+    assert.equal((await call("GET", `/api/products/${gel.id}`)).data.stock, 23, "and its held units are released");
+  });
+
+  await step("orders: packed, shipped with tracking, then cancelled with stock returned exactly once", async () => {
+    const id = paidGelOrder.id;
+    assert.equal((await call("PATCH", `/api/orders/admin/${id}/status`, { token: manager, body: { status: "packed" } })).status, 200);
+    const wrong = await call("PATCH", `/api/orders/admin/${id}/status`, { token: manager, body: { status: "ready_for_pickup" } });
+    assert.equal(wrong.status, 400, "a delivery order cannot be marked ready for pick-up");
+    const badLink = await call("PATCH", `/api/orders/admin/${id}/status`, {
+      token: manager,
+      body: { status: "shipped", trackingUrl: "javascript:alert(1)" },
+    });
+    assert.equal(badLink.status, 400);
+    const shipped = await call("PATCH", `/api/orders/admin/${id}/status`, {
+      token: manager,
+      body: { status: "shipped", courier: "Australia Post", trackingNumber: "AP123456", trackingUrl: "https://auspost.com.au/mypost/track/AP123456" },
+    });
+    assert.equal(shipped.status, 200, JSON.stringify(shipped.data));
+    assert.equal(shipped.data.order.trackingNumber, "AP123456");
+    assert.ok(shipped.data.order.shippedAt);
+    assert.deepEqual(
+      shipped.data.order.history.map((h) => h.status),
+      ["awaiting_payment", "payment_received", "packed", "shipped"]
+    );
+    assert.equal(shipped.data.order.deliveryAddress.instructions, "Leave at reception");
+
+    const before = Number((await pool.query(`SELECT stock FROM inventory_items WHERE id = $1`, [gel.inventoryItemId])).rows[0].stock.R);
+    const cancelled = await call("PATCH", `/api/orders/admin/${id}/status`, {
+      token: manager,
+      body: { status: "cancelled", restock: true, note: "Customer changed their mind" },
+    });
+    assert.equal(cancelled.status, 200);
+    const afterQty = Number((await pool.query(`SELECT stock FROM inventory_items WHERE id = $1`, [gel.inventoryItemId])).rows[0].stock.R);
+    assert.equal(afterQty, before + 2, "the two units go back on the shelf");
+    assert.equal((await call("POST", `/api/orders/admin/${id}/restock`, { token: manager })).status, 409, "never twice");
+  });
+
+  await step("stock: two customers reaching for the last unit, exactly one gets it", async () => {
+    const set = await call("POST", `/api/products/admin/${gel.id}/stock`, {
+      token: owner,
+      body: { studio: "R", qty: 1, kind: "count", note: "Stocktake" },
+    });
+    assert.equal(set.status, 200, JSON.stringify(set.data));
+    const race = await Promise.all(
+      [1, 2].map((n) =>
+        checkout({ items: [{ id: gel.id, qty: 1 }], fulfilment: "pickup", pickupStudio: "R", checkoutKey: `race-key-00000000000${n}`, ...shopper })
+      )
+    );
+    assert.deepEqual(race.map((r) => r.status).sort(), [201, 409], JSON.stringify(race.map((r) => r.data)));
+    const free = (await call("GET", `/api/products/${gel.id}`)).data;
+    assert.equal(free.stock, 0);
+    assert.equal(free.inStock, false);
+  });
+
+  let fullRef;
+  await step("bookings: full online payment confirms only after the verified Stripe webhook", async () => {
+    const { date: d } = workingDay(simran, 6);
+    const [slot] = await openSlots("R", d, [lam.number], "s1");
+    const res = await book({ ...guest, date: d, time: slot, treatments: [lam.number], paymentOption: "full", paid: true, amountPaid: 99 });
+    assert.equal(res.status, 201, JSON.stringify(res.data));
+    fullRef = res.data.ref;
+    assert.ok(res.data.checkoutUrl, "the guest is sent to Stripe");
+    assert.equal(res.data.status, "awaiting_payment");
+    assert.equal(res.data.onlineAmount, 99);
+    assert.equal(res.data.amountPaid, 0, "nothing counts as paid until Stripe says so");
+
+    const clash = await book({ ...guest, date: d, time: slot, treatments: [lam.number], email: "other@example.com" });
+    assert.equal(clash.status, 409, "the temporary reservation holds the chair");
+
+    await pool.query(`UPDATE bookings SET stripe_session_id = 'cs_test_bk_full' WHERE ref = $1`, [fullRef]);
+    const wrongAmount = paidSession("evt_bk_full_bad", "cs_test_bk_other", fullRef, 9900, "pi_x");
+    assert.equal(await postWebhook(wrongAmount), 200);
+    assert.equal((await bookingRow(fullRef)).status, "awaiting_payment", "a different session cannot confirm it");
+
+    assert.equal(await postWebhook(paidSession("evt_bk_full", "cs_test_bk_full", fullRef, 9900, "pi_test_full")), 200);
+    assert.equal(await postWebhook(paidSession("evt_bk_full_dup", "cs_test_bk_full", fullRef, 9900, "pi_test_full")), 200);
+    const row = await bookingRow(fullRef);
+    assert.equal(row.status, "confirmed");
+    assert.equal(row.payment_status, "paid");
+    assert.equal(Number(row.amount_paid), 99, "a duplicate webhook does not double the payment");
+    const ledger = await pool.query(`SELECT COUNT(*)::int AS n FROM booking_payments WHERE booking_ref = $1`, [fullRef]);
+    assert.equal(ledger.rows[0].n, 1);
+  });
+
+  await step("bookings: exact 20% deposit, $79.20 balance, recorded at the studio by staff", async () => {
+    const st = await call("POST", "/api/admin/users", {
+      token: owner,
+      body: { username: "staff.r", name: "Staff R", role: "staff", studio: "R", password: "Staff-R-pass-123" },
+    });
+    assert.equal(st.status, 201);
+    staffR = (await call("POST", "/api/admin/login", { body: { username: "staff.r", password: "Staff-R-pass-123" } })).data.token;
+
+    const { date: d } = workingDay(simran, 8);
+    const [slot] = await openSlots("R", d, [lam.number], "s1");
+    const res = await book({ ...guest, date: d, time: slot, treatments: [lam.number], paymentOption: "deposit" });
+    assert.equal(res.status, 201, JSON.stringify(res.data));
+    assert.equal(lam.price, 99);
+    assert.equal(res.data.onlineAmount, 19.8, "20% of $99 is $19.80");
+    await pool.query(`UPDATE bookings SET stripe_session_id = 'cs_test_bk_dep' WHERE ref = $1`, [res.data.ref]);
+    assert.equal(await postWebhook(paidSession("evt_bk_dep", "cs_test_bk_dep", res.data.ref, 1980, "pi_test_dep")), 200);
+
+    const look = (await call("GET", `/api/booking/${res.data.ref}`)).data.booking;
+    assert.equal(look.status, "confirmed");
+    assert.equal(look.paymentStatus, "deposit_paid");
+    assert.equal(look.amountPaid, 19.8);
+    assert.equal(look.balanceDue, 79.2, "remaining balance $79.20");
+
+    const tooMuch = await call("POST", `/api/studio/bookings/${res.data.ref}/payments`, { token: staffR, body: { amount: 100, method: "card" } });
+    assert.equal(tooMuch.status, 400);
+    const pay = await call("POST", `/api/studio/bookings/${res.data.ref}/payments`, { token: staffR, body: { amount: 79.2, method: "eftpos" } });
+    assert.equal(pay.status, 200, JSON.stringify(pay.data));
+    assert.equal(pay.data.paymentStatus, "paid");
+    assert.equal(pay.data.balanceDue, 0);
+    assert.equal((await call("POST", `/api/studio/bookings/${res.data.ref}/payments`, { token: staffR, body: { amount: 1, method: "cash" } })).status, 409);
+    const detail = (await call("GET", `/api/studio/bookings/${res.data.ref}`, { token: staffR })).data;
+    assert.deepEqual(detail.payments.map((p) => [p.kind, p.amount]), [["online", 19.8], ["in_store", 79.2]]);
+  });
+
+  await step("bookings: an unpaid reservation expires and frees the slot; a late payment is refunded", async () => {
+    const { date: d } = workingDay(simran, 10);
+    const [slot] = await openSlots("R", d, [tint.number], "s1");
+    const held = await book({ ...guest, date: d, time: slot, treatments: [tint.number], paymentOption: "deposit" });
+    assert.equal(held.status, 201, JSON.stringify(held.data));
+    await pool.query(`UPDATE bookings SET stripe_session_id = 'cs_test_bk_exp' WHERE ref = $1`, [held.data.ref]);
+    assert.ok(!(await openSlots("R", d, [tint.number], "s1")).includes(slot), "held while paying");
+
+    await pool.query(`UPDATE bookings SET hold_expires_at = NOW() - INTERVAL '1 minute' WHERE ref = $1`, [held.data.ref]);
+    assert.ok((await openSlots("R", d, [tint.number], "s1")).includes(slot), "free again once the hold runs out");
+
+    const taker = await book({ ...guest, date: d, time: slot, treatments: [tint.number], email: "taker@example.com" });
+    assert.equal(taker.status, 201, JSON.stringify(taker.data));
+    await expireBookingHolds();
+    assert.equal((await bookingRow(held.data.ref)).status, "expired");
+
+    const depositCents = Math.round(Number((await bookingRow(held.data.ref)).online_amount) * 100);
+    assert.equal(await postWebhook(paidSession("evt_bk_late", "cs_test_bk_exp", held.data.ref, depositCents, "pi_test_late")), 200);
+    const row = await bookingRow(held.data.ref);
+    assert.equal(row.status, "expired", "the slot went to someone else, so it stays released");
+    assert.equal(row.payment_status, "refunded", "and the late payment is refunded automatically");
+    assert.equal(Number(row.amount_refunded), depositCents / 100);
+  });
+
+  await step("bookings: guest cancellation in good time refunds the online payment", async () => {
+    const cancel = await call("DELETE", `/api/booking/${fullRef}`, { headers: { "X-Forwarded-For": nextIp() } });
+    assert.equal(cancel.status, 200, JSON.stringify(cancel.data));
+    assert.equal(cancel.data.refunded, 99);
+    const row = await bookingRow(fullRef);
+    assert.equal(row.status, "cancelled");
+    assert.equal(row.payment_status, "refunded");
+  });
+
+  await step("permissions: staff and managers are limited by the server, not only the menu", async () => {
+    const denied = [
+      ["GET", "/api/products/admin/all"],
+      ["PUT", "/api/content/admin/home"],
+      ["GET", "/api/media"],
+      ["PATCH", "/api/business/settings"],
+      ["GET", "/api/admin/users"],
+      ["POST", "/api/categories/admin"],
+      ["GET", "/api/business/export/orders"],
+      ["GET", "/api/business/backup/database"],
+      ["POST", `/api/studio/bookings/${fullRef}/refund`],
+      ["GET", "/api/orders/admin"],
+      ["POST", "/api/studio/inventory/items"],
+    ];
+    for (const [method, path] of denied) {
+      const r = await call(method, path, { token: staffR, body: method === "GET" ? undefined : {} });
+      assert.equal(r.status, 403, `${method} ${path} should be refused for staff, got ${r.status}`);
+    }
+    const dash = await call("GET", "/api/business/dashboard", { token: staffR });
+    assert.equal(dash.status, 200);
+    assert.equal(dash.data.money, null, "staff do not see takings");
+    assert.equal(dash.data.scope, "R");
+    for (const path of ["/api/content/admin", "/api/media", "/api/products/admin/all"]) {
+      assert.equal((await call("GET", path, { token: manager })).status, 403, `manager ${path}`);
+    }
+    assert.equal((await call("GET", "/api/business/dashboard", { token: manager })).data.scope, "R");
+    assert.equal((await call("GET", "/api/studio/inventory")).status, 401, "no token, no access");
+  });
+
+  await step("website content: draft, preview, publish, discard, rollback; unsafe links refused", async () => {
+    const section = (await call("GET", "/api/content/admin/home", { token: owner })).data;
+    assert.equal(section.published.hero.titleLine1, "Precision brows.");
+    const draft = JSON.parse(JSON.stringify(section.draft));
+    draft.hero.titleLine1 = "Brows by design.";
+    draft.hero.imageUrl = media.url;
+    draft.sections = draft.sections.map((s) => (s.key === "reviews" ? { ...s, visible: false } : s));
+    draft.unknownField = "dropped";
+    const saved = await call("PUT", "/api/content/admin/home", { token: owner, body: { content: draft } });
+    assert.equal(saved.status, 200, JSON.stringify(saved.data));
+    assert.equal(saved.data.hasUnpublishedChanges, true);
+    assert.equal((await call("GET", "/api/content")).data.sections.home.hero.titleLine1, "Precision brows.", "visitors see no change yet");
+    const preview = await call("GET", "/api/content/preview", { token: owner });
+    assert.equal(preview.data.sections.home.hero.titleLine1, "Brows by design.");
+    assert.equal(preview.data.sections.home.unknownField, undefined);
+
+    assert.equal((await call("POST", "/api/content/admin/home/publish", { token: owner })).status, 200);
+    const live = (await call("GET", "/api/content")).data.sections.home;
+    assert.equal(live.hero.titleLine1, "Brows by design.", "published changes are live without a rebuild");
+    assert.equal(live.sections.find((s) => s.key === "reviews").visible, false);
+
+    const evil = JSON.parse(JSON.stringify(draft));
+    evil.hero.primaryButton.link = "javascript:alert(1)";
+    assert.equal((await call("PUT", "/api/content/admin/home", { token: owner, body: { content: evil } })).status, 400);
+
+    const scratch = JSON.parse(JSON.stringify(draft));
+    scratch.hero.badge = "Unwanted";
+    await call("PUT", "/api/content/admin/home", { token: owner, body: { content: scratch } });
+    const discarded = await call("POST", "/api/content/admin/home/discard", { token: owner });
+    assert.equal(discarded.data.hasUnpublishedChanges, false);
+
+    const versions = (await call("GET", "/api/content/admin/home/versions", { token: owner })).data;
+    assert.ok(versions.length >= 1);
+    await call("POST", "/api/content/admin/home/restore/defaults", { token: owner });
+    await call("POST", "/api/content/admin/home/publish", { token: owner });
+    assert.equal((await call("GET", "/api/content")).data.sections.home.hero.titleLine1, "Precision brows.");
+
+    const hours = await call("PATCH", "/api/business/locations/HB", { token: owner, body: { hours: "Mon–Sun: 10am–6pm" } });
+    assert.equal(hours.status, 200, JSON.stringify(hours.data));
+    const locs = (await call("GET", "/api/content")).data.locations;
+    assert.equal(locs.find((l) => l.k === "HB").hours, "Mon–Sun: 10am–6pm");
+    assert.equal((await call("GET", "/api/content/admin/nope", { token: owner })).status, 404);
+  });
+
+  await step("accounts: password change, emailed reset link, and lockout after repeated failures", async () => {
+    await call("POST", "/api/admin/users", {
+      token: owner,
+      body: { username: "owner2", name: "Second Owner", role: "owner", email: "owner2@example.com", password: "Owner-two-pass-1" },
+    });
+    const login = (password, xff) =>
+      call("POST", "/api/admin/login", { body: { username: "owner2", password }, headers: { "X-Forwarded-For": xff || nextIp() } });
+    const t1 = (await login("Owner-two-pass-1")).data.token;
+    assert.equal((await call("POST", "/api/admin/password", { token: t1, body: { currentPassword: "wrong", newPassword: "Owner-two-pass-2" } })).status, 400);
+    const changed = await call("POST", "/api/admin/password", { token: t1, body: { currentPassword: "Owner-two-pass-1", newPassword: "Owner-two-pass-2" } });
+    assert.equal(changed.status, 200, JSON.stringify(changed.data));
+    assert.equal((await call("GET", "/api/admin/me", { token: t1 })).status, 401, "old sessions end after a password change");
+    assert.equal((await call("GET", "/api/admin/me", { token: changed.data.token })).status, 200);
+    assert.equal((await call("POST", "/api/admin/login", { body: { username: "owner2@example.com", password: "Owner-two-pass-2" }, headers: { "X-Forwarded-For": nextIp() } })).status, 200, "sign in by email");
+
+    const forgot = await call("POST", "/api/admin/forgot-password", { body: { username: "owner2" }, headers: { "X-Forwarded-For": nextIp() } });
+    assert.equal(forgot.status, 200);
+    const nobody = await call("POST", "/api/admin/forgot-password", { body: { username: "nobody" }, headers: { "X-Forwarded-For": nextIp() } });
+    assert.equal(nobody.data.message, forgot.data.message, "the answer never reveals who has an account");
+    const tokens = await pool.query(`SELECT * FROM password_reset_tokens t JOIN admin_users u ON u.id = t.user_id WHERE u.username = 'owner2'`);
+    assert.equal(tokens.rowCount, 1);
+    assert.equal(tokens.rows[0].token_hash.length, 64, "only a hash of the token is stored");
+
+    const raw = "known-test-token-0123456789abcdef";
+    await pool.query(`UPDATE password_reset_tokens SET used_at = NOW()`);
+    await pool.query(
+      `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at)
+       SELECT id, $1, NOW() + INTERVAL '1 hour' FROM admin_users WHERE username = 'owner2'`,
+      [crypto.createHash("sha256").update(raw).digest("hex")]
+    );
+    const reset = await call("POST", "/api/admin/reset-password", { body: { token: raw, password: "Owner-two-pass-3" }, headers: { "X-Forwarded-For": nextIp() } });
+    assert.equal(reset.status, 200, JSON.stringify(reset.data));
+    assert.equal((await call("POST", "/api/admin/reset-password", { body: { token: raw, password: "Owner-two-pass-4" }, headers: { "X-Forwarded-For": nextIp() } })).status, 400, "single use");
+    assert.equal((await login("Owner-two-pass-3")).status, 200);
+
+    for (let i = 0; i < 8; i++) await login("not-the-password");
+    const locked = await login("Owner-two-pass-3");
+    assert.equal(locked.status, 429, "the account is locked after 8 wrong passwords");
+    const users = (await call("GET", "/api/admin/users", { token: owner })).data;
+    const o2 = users.find((u) => u.username === "owner2");
+    assert.equal(o2.locked, true);
+    await call("PATCH", `/api/admin/users/${o2.id}`, { token: owner, body: { unlock: true } });
+    assert.equal((await login("Owner-two-pass-3")).status, 200, "the owner can unlock it");
+  });
+
+  await step("discounts: product- and category-specific codes only discount matching items", async () => {
+    await pool.query(`UPDATE inventory_items SET stock = jsonb_set(stock, '{R}', '10') WHERE id = $1`, [gel.inventoryItemId]);
+    const code = await call("POST", "/api/shop/admin/discounts", {
+      token: owner,
+      body: { code: "GELHALF", kind: "percent", amount: 50, appliesTo: "products", productIds: [gel.id] },
+    });
+    assert.equal(code.status, 201, JSON.stringify(code.data));
+    const p2 = await p2Price();
+    const q = await call("POST", "/api/checkout/quote", {
+      body: { items: [{ id: gel.id, qty: 2 }, { id: 2, qty: 1 }], fulfilment: "pickup", pickupStudio: "R", discountCode: "gelhalf" },
+    });
+    assert.equal(q.status, 200, JSON.stringify(q.data));
+    assert.equal(q.data.discount, 25, "50% of the two gels only");
+    assert.equal(q.data.total, Math.round((50 + p2 - 25) * 100) / 100);
+    const none = await call("POST", "/api/checkout/quote", {
+      body: { items: [{ id: 2, qty: 1 }], fulfilment: "pickup", pickupStudio: "R", discountCode: "GELHALF" },
+    });
+    assert.equal(none.status, 400);
+    const cat = await call("POST", "/api/shop/admin/discounts", {
+      token: owner,
+      body: { code: "BROW5", kind: "fixed", amount: 5, appliesTo: "categories", categoryIds: [browCategory.id] },
+    });
+    assert.equal(cat.status, 201);
+    const edit = await call("PATCH", `/api/shop/admin/discounts/${cat.data.id}`, { token: owner, body: { amount: 7.5 } });
+    assert.equal(edit.data.amount, 7.5);
+    const q2 = await call("POST", "/api/checkout/quote", {
+      body: { items: [{ id: gel.id, qty: 1 }], fulfilment: "pickup", pickupStudio: "R", discountCode: "BROW5" },
+    });
+    assert.equal(q2.data.discount, 7.5);
+  });
+
+  await step("in-store sales update stock and the dashboard; exports download", async () => {
+    const before = Number((await pool.query(`SELECT stock FROM inventory_items WHERE id = $1`, [gel.inventoryItemId])).rows[0].stock.R);
+    const sale = await call("POST", `/api/studio/inventory/${gel.inventoryItemId}/move`, {
+      token: staffR,
+      body: { studio: "R", qty: 1, kind: "sale", unitPrice: 28 },
+    });
+    assert.equal(sale.status, 200, JSON.stringify(sale.data));
+    assert.equal(sale.data.after, before - 1);
+    const dash = (await call("GET", "/api/business/dashboard", { token: owner })).data;
+    assert.ok(dash.money.inStoreSales >= 28, JSON.stringify(dash.money));
+    assert.ok(dash.money.depositsReceived >= 19.8);
+    assert.ok(dash.branches.some((b) => b.key === "R"));
+    assert.ok(Array.isArray(dash.todayAppointments));
+    for (const what of ["orders", "bookings", "customers", "stock", "stock-movements"]) {
+      const r = await fetch(`${base}/api/business/export/${what}`, { headers: { Authorization: `Bearer ${owner}` } });
+      assert.equal(r.status, 200, what);
+      assert.match(r.headers.get("content-type"), /text\/csv/);
+    }
+  });
+
+  await step("services: owner edits a service price, picture and locations; old bookings keep their price", async () => {
+    const before = await bookingRow(fullRef);
+    const upd = await call("PATCH", `/api/studio/treatments/${lam.number}`, {
+      token: owner,
+      body: { price: 109, imageUrl: media.url, locations: ["R", "H2"] },
+    });
+    assert.equal(upd.status, 200, JSON.stringify(upd.data));
+    assert.equal(upd.data.price, 109);
+    assert.equal(upd.data.imageUrl, media.url);
+    assert.equal(Number((await bookingRow(fullRef)).price), Number(before.price), "historical booking price unchanged");
+    const hb = await call("GET", `/api/booking/slots?studio=HB&date=${addDays(sydneyNow().date, 3)}&treatments=${lam.number}`);
+    assert.equal(hb.status, 400, "not offered at Hornsby any more");
+    const svc = await call("POST", "/api/studio/treatments", {
+      token: owner,
+      body: { title: "Eyebrow threading", categoryId: (await call("GET", "/api/categories/admin?kind=service", { token: owner })).data.find((c) => c.name === "Threading").id, dur: 15, price: 18 },
+    });
+    assert.equal(svc.status, 201, JSON.stringify(svc.data));
+    assert.equal(svc.data.label, "Threading");
   });
 
   await step("audit log records who changed what", async () => {

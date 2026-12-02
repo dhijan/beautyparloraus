@@ -1,18 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 
-import {
-  createBooking,
-  getBookingConfig,
-  getSlots,
-  startDepositPayment,
-} from "../api/bookingApi";
-import type {
-  Booking,
-  BookingConfig,
-  Slot,
-} from "../api/bookingApi";
-import { BIZ } from "../data/salonData";
+import { createBooking, getBookingConfig, getSlots } from "../api/bookingApi";
+import type { Booking, BookingConfig, PaymentOption, Slot } from "../api/bookingApi";
 import {
   MON,
   WD,
@@ -22,9 +12,12 @@ import {
   icsFor,
   itemsLabel,
   money,
+  money2,
   nextDays,
   t12,
 } from "../lib/booking";
+import { useSection } from "../lib/siteContent";
+import { useSeo } from "../lib/seo";
 import QrPass from "../components/QrPass";
 
 const STEP_LABELS = [
@@ -47,14 +40,21 @@ const phoneOk = (value: string) => {
 
 function Book() {
   const [params] = useSearchParams();
+  const global = useSection("global");
+  useSeo("book");
+  const BIZ = {
+    phone: global.phone,
+    tel: `tel:${global.phone.replace(/[^\d+]/g, "")}`,
+    policy: global.walkInPolicy,
+  };
 
   const [config, setConfig] = useState<BookingConfig | null>(null);
   const [loading, setLoading] = useState(true);
 
   const [step, setStep] = useState(0);
   const [cat, setCat] = useState(params.get("cat") || "all");
-  const [studio, setStudio] = useState<string | null>(null);
-  const [serviceIds, setServiceIds] = useState<string[]>([]);
+  const [studio, setStudio] = useState<string | null>(params.get("studio"));
+  const [serviceIds, setServiceIds] = useState<string[]>(params.get("treatment") ? [String(params.get("treatment"))] : []);
   const [staffId, setStaffId] = useState("any");
   const [date, setDate] = useState<string | null>(null);
   const [time, setTime] = useState<string | null>(null);
@@ -71,7 +71,7 @@ function Book() {
   const [consent, setConsent] = useState(false);
   const [touched, setTouched] = useState(false);
 
-  const [pay, setPay] = useState<"deposit" | "studio">("studio");
+  const [pay, setPay] = useState<PaymentOption>("in_store");
 
   const [booked, setBooked] = useState<Booking | null>(null);
   const [saving, setSaving] = useState(false);
@@ -81,7 +81,8 @@ function Book() {
   const treatments = useMemo(() => config?.treatments ?? [], [config]);
   const roster = useMemo(() => config?.staff ?? [], [config]);
   const policy = config?.policy;
-  const onlineDeposits = Boolean(policy?.onlineDeposits);
+  const paymentOptions: PaymentOption[] = policy?.paymentOptions?.length ? policy.paymentOptions : ["in_store"];
+  const onlinePay = pay === "full" || pay === "deposit";
   const maxTreatments = policy?.maxTreatments ?? 4;
   const cutoffHours = policy?.cutoffHours ?? 24;
 
@@ -91,24 +92,39 @@ function Book() {
   const totalDur = chosen.reduce((n, t) => n + t.dur, 0);
   const totalPrice = chosen.reduce((n, t) => n + t.price, 0);
   const deposit = chosen.length ? depositFor(totalPrice) : 0;
+  const payToday = pay === "full" ? totalPrice : pay === "deposit" ? deposit : 0;
 
   const studioRec = studios.find((s) => s.k === studio) || null;
   const staffPick = staffId === "any" ? null : roster.find((s) => s.id === staffId);
   const days = nextDays(Math.min(DAYS_AHEAD, policy?.maxDaysAhead ?? DAYS_AHEAD), policy?.today);
 
-  // Therapists at this studio qualified for every chosen treatment.
+  // Therapists at this studio qualified for every chosen treatment (by the
+  // category's stable id; older data falls back to the category name).
   const staffPool = roster.filter(
-    (s) => s.studio === studio && chosen.every((t) => (s.cats || []).includes(t.label))
+    (s) =>
+      s.studio === studio &&
+      chosen.every((t) =>
+        t.categoryId !== null && s.categoryIds ? s.categoryIds.includes(t.categoryId) : (s.cats || []).includes(t.label)
+      )
   );
+  // Treatments offered at the chosen studio.
+  const offeredHere = (t: { locations: string[] }) => !studio || !t.locations?.length || t.locations.includes(studio);
 
   useEffect(() => {
     getBookingConfig()
       .then((data) => {
         setConfig(data);
-        if (data.policy.onlineDeposits) setPay("deposit");
+        const options = data.policy.paymentOptions || ["in_store"];
+        setPay(options.includes("deposit") ? "deposit" : options[0]);
+        // Coming from a location or service page: skip ahead.
+        const fromStudio = params.get("studio");
+        if (fromStudio && data.studios.some((s) => s.k === fromStudio)) setStep(params.get("treatment") ? 2 : 1);
+        else setStudio(null);
       })
       .catch((e: Error) => setError(e.message))
       .finally(() => setLoading(false));
+    // Read the link's choices once, on arrival.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Availability is the server's call, not ours — re-ask whenever the shape of
@@ -189,7 +205,7 @@ function Book() {
     setSaving(true);
     setError("");
 
-    let created: Booking;
+    let created: Awaited<ReturnType<typeof createBooking>>;
 
     try {
       created = await createBooking({
@@ -202,6 +218,7 @@ function Book() {
         phone: phone.trim(),
         email: email.trim(),
         notes: notes.trim(),
+        paymentOption: pay,
       });
     } catch (e) {
       // Most likely the slot went while the form was being filled in.
@@ -212,18 +229,11 @@ function Book() {
       return;
     }
 
-    // The booking exists and holds the chair. A deposit, if chosen, is paid
-    // on Stripe's own page; if that fails the guest can pay from /manage.
-    if (pay === "deposit" && onlineDeposits && created.deposit > 0) {
-      try {
-        const { url } = await startDepositPayment(created.ref);
-        window.location.assign(url);
-        return;
-      } catch (e) {
-        setError(
-          `Your booking is saved, but the deposit page could not open: ${(e as Error).message} You can pay from Manage booking, or in studio.`
-        );
-      }
+    // Paying online: the time is held for a short while and the guest pays on
+    // Stripe's page. The booking is confirmed when Stripe confirms payment.
+    if (created.checkoutUrl) {
+      window.location.assign(created.checkoutUrl);
+      return;
     }
 
     setBooked(created);
@@ -291,7 +301,9 @@ function Book() {
     step === 6
       ? "Keep the reference code — you will need it to move or cancel."
       : step === 5
-        ? "Requests are confirmed by the studio, usually within the hour."
+        ? onlinePay
+          ? "Confirmed as soon as your payment goes through."
+          : "Requests are confirmed by the studio, usually within the hour."
         : step === 1
           ? `Pick up to ${maxTreatments} treatments for one visit.`
           : "You can change any earlier step from the chips above.";
@@ -412,7 +424,7 @@ function Book() {
 
               <div className="bbh-bk-list">
                 {treatments
-                  .filter((t) => cat === "all" || t.label === cat)
+                  .filter((t) => (cat === "all" || t.label === cat) && offeredHere(t))
                   .map((t) => {
                     const on = serviceIds.includes(t.number);
                     const full = !on && serviceIds.length >= maxTreatments;
@@ -647,8 +659,7 @@ function Book() {
                 onClick={() => setConsent(!consent)}
               >
                 <i>{consent ? "✓" : ""}</i>I understand changes within {cutoffHours}{" "}
-                hours need a phone call, and cancelling inside that window
-                forfeits any deposit paid.
+                hours need a phone call, and I accept the cancellation policy.
               </button>
 
               {touched && detailsProblem && (
@@ -661,38 +672,38 @@ function Book() {
 
           {step === 5 && (
             <div>
-              <h2>Secure the slot</h2>
+              <h2>Choose how to pay</h2>
               <p>
-                {onlineDeposits
-                  ? "A deposit holds the chair and comes off your final bill. Or pay the whole thing in studio."
+                {paymentOptions.some((o) => o !== "in_store")
+                  ? `Pay the full price now, or a ${policy?.depositPercent ?? 20}% deposit now and the rest at the studio. Your appointment is confirmed as soon as your payment goes through.`
                   : "Pay for your appointment in studio on the day."}
               </p>
 
               <div className="bbh-bk-grid">
-                {(onlineDeposits
-                  ? [
-                      {
-                        k: "deposit" as const,
-                        tag: "Pay deposit now",
-                        amount: money(deposit),
-                        copy: "Paid securely on Stripe's checkout page. Comes off your final bill.",
-                      },
-                      {
-                        k: "studio" as const,
-                        tag: "Pay in studio",
-                        amount: "On the day",
-                        copy: "Slot held for 30 minutes past your start time.",
-                      },
-                    ]
-                  : [
-                      {
-                        k: "studio" as const,
-                        tag: "Pay in studio",
-                        amount: "On the day",
-                        copy: "Slot held for 30 minutes past your start time.",
-                      },
-                    ]
-                ).map((p) => (
+                {paymentOptions
+                  .map((k) =>
+                    k === "full"
+                      ? {
+                          k,
+                          tag: "Pay in full now",
+                          amount: money2(totalPrice),
+                          copy: "Nothing more to pay on the day. Paid securely on Stripe.",
+                        }
+                      : k === "deposit"
+                        ? {
+                            k,
+                            tag: `Pay ${policy?.depositPercent ?? 20}% deposit now`,
+                            amount: money2(deposit),
+                            copy: `Remaining ${money2(totalPrice - deposit)} paid at the studio.`,
+                          }
+                        : {
+                            k,
+                            tag: "Pay in studio",
+                            amount: "On the day",
+                            copy: "The studio confirms your request, usually within the hour.",
+                          }
+                  )
+                  .map((p) => (
                   <button
                     key={p.k}
                     className={`bbh-bk-option ${pay === p.k ? "selected" : ""}`}
@@ -709,10 +720,10 @@ function Book() {
                 ))}
               </div>
 
-              {pay === "deposit" && onlineDeposits && (
+              {onlinePay && (
                 <p className="bbh-bk-hint" style={{ marginTop: 14 }}>
-                  After you confirm, you will be taken to Stripe to pay the
-                  deposit in AUD. We never see or store your card details.
+                  After you confirm, we hold your time for {policy?.holdMinutes ?? 30} minutes while you pay{" "}
+                  {money2(payToday)} AUD on Stripe. We never see or store your card details.
                 </p>
               )}
 
@@ -726,9 +737,14 @@ function Book() {
                 <span>✳</span>
                 <p>
                   Reschedule online up to {cutoffHours} hours before with your
-                  reference code. Inside {cutoffHours} hours please call the
-                  studio; a cancellation then forfeits any deposit — the
-                  therapist's time is already blocked.
+                  reference code. Cancel at least {policy?.refundWindowHours ?? cutoffHours} hours ahead
+                  for a refund of what you paid online; later cancellations{" "}
+                  {policy?.lateCancelRefund === "full"
+                    ? "are still refunded"
+                    : policy?.lateCancelRefund === "keep_deposit"
+                      ? "keep the deposit"
+                      : "are not refunded"}
+                  . <Link to="/policies/cancellation">Cancellation policy</Link>
                 </p>
               </div>
             </div>
@@ -778,14 +794,12 @@ function Book() {
                       v: `${dLabel(booked.date)} at ${t12(booked.time)}`,
                     },
                     {
-                      k: "Paid today",
-                      v: booked.paid
-                        ? `${money(booked.deposit)} deposit`
-                        : "Nothing — pay in studio",
+                      k: "Paid online",
+                      v: booked.amountPaid > 0 ? money2(booked.amountPaid) : "Nothing — pay in studio",
                     },
                     {
                       k: "Balance",
-                      v: `${money(booked.price - (booked.paid ? booked.deposit : 0))} on the day`,
+                      v: `${money2(booked.balanceDue)} on the day`,
                     },
                   ].map((row) => (
                     <div key={row.k}>
@@ -838,10 +852,8 @@ function Book() {
 
           <div className="bbh-bk-totals">
             <div>
-              <div className="lbl">Deposit today</div>
-              <div className="deposit">
-                {money(pay === "deposit" && onlineDeposits ? deposit : 0)}
-              </div>
+              <div className="lbl">{pay === "full" ? "Pay today" : pay === "deposit" ? "Deposit today" : "Pay today"}</div>
+              <div className="deposit">{money2(payToday)}</div>
             </div>
 
             <div style={{ textAlign: "right" }}>
@@ -863,9 +875,11 @@ function Book() {
               {saving
                 ? "Booking…"
                 : step === 5
-                  ? pay === "deposit" && onlineDeposits
-                    ? "Confirm & pay deposit"
-                    : "Confirm booking"
+                  ? pay === "full"
+                    ? `Pay ${money2(totalPrice)} and book`
+                    : pay === "deposit"
+                      ? `Pay ${money2(deposit)} deposit and book`
+                      : "Confirm booking"
                   : "Continue"}
             </button>
           )}

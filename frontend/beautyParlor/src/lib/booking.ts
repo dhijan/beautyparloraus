@@ -67,16 +67,22 @@ export const nextDays = (n: number, start = sydneyToday()) =>
 /** Whole dollars stay whole ($85); anything else shows cents ($12.50). */
 export const money = (n: number) => {
   const cents = Math.round(n * 100);
-  return cents % 100 === 0 ? `$${cents / 100}` : `$${(cents / 100).toFixed(2)}`;
+  return cents % 100 === 0 ? `${cents / 100}` : `${(cents / 100).toFixed(2)}`;
 };
+
+/** Always two decimals: $19.80. */
+export const money2 = (n: number) => `${(Math.round(n * 100) / 100).toFixed(2)}`;
 
 /** "Brow lamination + Brow tint", for a booking with several treatments. */
 export const itemsLabel = (booking: Booking, fallback = "Appointment") =>
   booking.items?.length ? booking.items.map((i) => i.title).join(" + ") : fallback;
 
-/** Mirrors the server's rule so the summary panel can show it before booking. */
-export const depositFor = (price: number) =>
-  Math.max(10, Math.round((price * 0.2) / 5) * 5);
+/**
+ * Mirrors the server's rule so the summary panel can show it before booking:
+ * exactly 20% of the price, to the cent ($99 -> $19.80). The server
+ * recalculates it from the database price; this is display only.
+ */
+export const depositFor = (price: number) => Math.round(Math.round(price * 100) * 0.2) / 100;
 
 export const STATUS_LABEL: Record<Booking["status"], string> = {
   pending: "Awaiting confirmation",
@@ -84,6 +90,16 @@ export const STATUS_LABEL: Record<Booking["status"], string> = {
   completed: "Completed",
   cancelled: "Cancelled",
   declined: "Declined",
+  awaiting_payment: "Awaiting payment",
+  expired: "Reservation expired",
+};
+
+export const PAYMENT_LABEL: Record<Booking["paymentStatus"], string> = {
+  unpaid: "Unpaid",
+  deposit_paid: "Deposit paid",
+  paid: "Fully paid",
+  partially_refunded: "Partly refunded",
+  refunded: "Refunded",
 };
 
 /** Downloadable calendar entry for the confirmation screen. */

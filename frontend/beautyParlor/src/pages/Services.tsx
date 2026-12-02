@@ -1,13 +1,21 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { getBookingConfig } from "../api/bookingApi";
-import type { Treatment } from "../api/bookingApi";
+import type { Studio, Treatment } from "../api/bookingApi";
 import { money } from "../lib/booking";
-import { treatmentImage } from "../data/salonData";
+import { useSection } from "../lib/siteContent";
+import { useSeo } from "../lib/seo";
+import { mediaUrl } from "../lib/media";
+
+const FALLBACK_IMAGE = "https://images.unsplash.com/photo-1560066984-138dadb4c035?w=900&q=80";
 
 function Services() {
+  const page = useSection("servicesPage");
+  useSeo("services");
+
   const [treatments, setTreatments] = useState<Treatment[]>([]);
   const [categories, setCategories] = useState<string[]>([]);
+  const [studios, setStudios] = useState<Studio[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedFilter, setSelectedFilter] = useState("all");
@@ -19,6 +27,7 @@ function Services() {
       .then((config) => {
         setTreatments(config.treatments);
         setCategories(config.categories);
+        setStudios(config.studios);
       })
       .catch(() => setTreatments([]))
       .finally(() => setLoading(false));
@@ -29,13 +38,17 @@ function Services() {
 
     return treatments.filter((t) => {
       const haystack = `${t.title} ${t.label} ${t.description}`.toLowerCase();
-
-      return (
-        haystack.includes(needle) &&
-        (selectedFilter === "all" || t.label === selectedFilter)
-      );
+      return haystack.includes(needle) && (selectedFilter === "all" || t.label === selectedFilter);
     });
   }, [treatments, searchQuery, selectedFilter]);
+
+  const where = (t: Treatment) =>
+    t.locations?.length && t.locations.length < studios.length
+      ? studios
+          .filter((s) => t.locations.includes(s.k))
+          .map((s) => s.short)
+          .join(", ")
+      : "";
 
   return (
     <main className="bbh-page">
@@ -45,27 +58,15 @@ function Services() {
 
       <div className="bbh-page-head" style={{ marginTop: 20 }}>
         <h1 className="bbh-display bbh-h1 bbh-fade-up">
-          Every <em>treatment</em>
+          {page.title} <em>{page.titleEmphasis}</em>
         </h1>
 
-        <p
-          className="bbh-lede bbh-fade-up"
-          style={{ maxWidth: 400, animationDelay: "0.12s" }}
-        >
-          Each service is performed by a specialist therapist. Every treatment
-          here is bookable online — prices confirmed at consultation.
+        <p className="bbh-lede bbh-fade-up" style={{ maxWidth: 400, animationDelay: "0.12s" }}>
+          {page.lede}
         </p>
       </div>
 
-      <div
-        style={{
-          display: "flex",
-          gap: 16,
-          flexWrap: "wrap",
-          alignItems: "center",
-          marginTop: 40,
-        }}
-      >
+      <div style={{ display: "flex", gap: 16, flexWrap: "wrap", alignItems: "center", marginTop: 40 }}>
         <label className="bbh-search" style={{ flex: "1 1 280px" }}>
           <i className="fa-solid fa-magnifying-glass" aria-hidden="true"></i>
           <input
@@ -82,6 +83,7 @@ function Services() {
             <button
               key={filter}
               className={selectedFilter === filter ? "active" : ""}
+              aria-pressed={selectedFilter === filter}
               onClick={() => setSelectedFilter(filter)}
             >
               {filter === "all" ? "All" : filter}
@@ -93,31 +95,18 @@ function Services() {
       {loading ? (
         <p className="bbh-state">Loading services…</p>
       ) : filtered.length === 0 ? (
-        <p className="bbh-state">
-          No services found. Try another search or filter.
-        </p>
+        <p className="bbh-state">No services found. Try another search or filter.</p>
       ) : (
         <div className="bbh-svc-rows">
           {filtered.map((t, index) => (
-            <article
-              key={t.number}
-              className="bbh-svc-row bbh-glass bbh-lift"
-              data-reveal={index % 4}
-            >
+            <article key={t.number} className="bbh-svc-row bbh-glass bbh-lift" data-reveal={index % 4}>
               <div className="bbh-thumb">
-                <img
-                  src={treatmentImage(t.label)}
-                  alt={t.title}
-                  loading="lazy"
-                />
+                <img src={mediaUrl(t.imageUrl) || FALLBACK_IMAGE} alt={t.title} loading="lazy" />
               </div>
 
               <div style={{ paddingTop: 6 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-                  <span
-                    className="bbh-meta"
-                    style={{ color: "var(--bbh-brass-deep)" }}
-                  >
+                  <span className="bbh-meta" style={{ color: "var(--bbh-brass-deep)" }}>
                     {t.number}
                   </span>
                   <span className="bbh-meta">{t.label}</span>
@@ -126,6 +115,7 @@ function Services() {
                 <h2>{t.title}</h2>
 
                 {t.description && <p className="blurb">{t.description}</p>}
+                {where(t) && <p className="bbh-meta">Available at {where(t)}</p>}
               </div>
 
               <div className="includes-col" style={{ paddingTop: 10 }}>
@@ -144,10 +134,10 @@ function Services() {
 
                 <Link
                   className="bbh-btn sm"
-                  to={`/book?cat=${encodeURIComponent(t.label)}`}
+                  to={`/book?cat=${encodeURIComponent(t.label)}&treatment=${encodeURIComponent(t.number)}`}
                   style={{ marginTop: 22 }}
                 >
-                  Book this
+                  {page.bookButtonText}
                 </Link>
               </div>
             </article>

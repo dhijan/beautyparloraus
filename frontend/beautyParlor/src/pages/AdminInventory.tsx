@@ -13,6 +13,7 @@ import {
 import type { InventoryView } from "../api/studioApi";
 import type { Studio } from "../api/bookingApi";
 import StudioBar from "../components/admin/StudioBar";
+import { createStockLine } from "../api/adminApi";
 import { useStudioScope } from "../lib/studioScope";
 import { dLabel, money } from "../lib/booking";
 import { can, getAdminSession } from "../api/adminAuthApi";
@@ -26,7 +27,7 @@ const TABS = [
 
 // Staff record what leaves the shelf; managers handle the rest.
 const KINDS = [
-  ["sale", "Sale", false],
+  ["sale", "In-store sale", false],
   ["usage", "Used", false],
   ["damaged", "Damaged", false],
   ["expired", "Expired", false],
@@ -34,6 +35,7 @@ const KINDS = [
   ["transfer", "Transfer", true],
   ["adjustment", "Adjust", true],
   ["count", "Stocktake", true],
+  ["return", "Customer return", true],
 ] as const;
 
 const KIND_LABEL: Record<string, string> = {
@@ -47,6 +49,7 @@ const KIND_LABEL: Record<string, string> = {
   count: "Stocktake",
   transfer_out: "Transferred out",
   transfer_in: "Transferred in",
+  return: "Returned to stock",
 };
 
 const OUTGOING = ["sale", "usage", "damaged", "expired"];
@@ -72,7 +75,9 @@ function AdminInventory() {
     toStudio: "H2",
     qty: "1",
     note: "",
+    price: "",
   });
+  const [newItem, setNewItem] = useState<null | { name: string; cat: "Retail" | "Back bar"; sku: string; unit: string; cost: string; retail: string; par: string; supplier: string }>(null);
 
   const load = useCallback(async () => {
     try {
@@ -154,7 +159,7 @@ function AdminInventory() {
     const qty =
       move.kind === "adjustment"
         ? raw
-        : move.kind === "count" || move.kind === "receive"
+        : move.kind === "count" || move.kind === "receive" || move.kind === "return"
           ? Math.abs(raw)
           : -Math.abs(raw);
 
@@ -165,10 +170,28 @@ function AdminInventory() {
           qty,
           kind: move.kind,
           note: move.note.trim(),
+          ...(move.kind === "sale" && move.price !== "" ? { unitPrice: Number(move.price) } : {}),
         }),
       `${KIND_LABEL[move.kind]} · ${item?.name || "item"} at ${studioShort(target)}.`
     );
-    setMove((m) => ({ ...m, note: "" }));
+    setMove((m) => ({ ...m, note: "", price: "" }));
+  }
+
+  async function addStockLine() {
+    if (!newItem) return;
+    await run(async () => {
+      await createStockLine({
+        name: newItem.name,
+        cat: newItem.cat,
+        sku: newItem.sku,
+        unit: newItem.unit,
+        cost: Number(newItem.cost || 0),
+        retail: Number(newItem.retail || 0),
+        par: Number(newItem.par || 0),
+        supplier: newItem.supplier,
+      });
+      setNewItem(null);
+    }, `${newItem.name} added. Record a delivery to put stock on the shelf.`);
   }
 
   return (
@@ -179,8 +202,72 @@ function AdminInventory() {
           <h1>Stock &amp; inventory</h1>
         </div>
 
-        <StudioBar studios={studios} studio={studio} onChange={setStudio} />
+        <div className="studio-head-actions">
+          {isOwner && (
+            <button
+              className="studio-btn ghost"
+              onClick={() =>
+                setNewItem(newItem ? null : { name: "", cat: "Back bar", sku: "", unit: "", cost: "", retail: "", par: "3", supplier: "" })
+              }
+            >
+              {newItem ? "Close" : "＋ New stock line"}
+            </button>
+          )}
+          <StudioBar studios={studios} studio={studio} onChange={setStudio} />
+        </div>
       </header>
+
+      {newItem && (
+        <div className="studio-card">
+          <span className="studio-eyebrow">New stock line</span>
+          <p className="studio-muted">
+            Retail products sold online are added under Products, which creates their stock line for you. Use this for salon-use
+            consumables and in-store-only items.
+          </p>
+          <div className="studio-field-grid">
+            <label className="studio-field">
+              <span>Name</span>
+              <input value={newItem.name} onChange={(e) => setNewItem({ ...newItem, name: e.target.value })} />
+            </label>
+            <label className="studio-field">
+              <span>Type</span>
+              <select value={newItem.cat} onChange={(e) => setNewItem({ ...newItem, cat: e.target.value as "Retail" | "Back bar" })}>
+                <option value="Back bar">Salon use (back bar)</option>
+                <option value="Retail">Retail</option>
+              </select>
+            </label>
+            <label className="studio-field">
+              <span>SKU</span>
+              <input value={newItem.sku} onChange={(e) => setNewItem({ ...newItem, sku: e.target.value })} />
+            </label>
+            <label className="studio-field">
+              <span>Unit</span>
+              <input value={newItem.unit} onChange={(e) => setNewItem({ ...newItem, unit: e.target.value })} placeholder="e.g. box of 100" />
+            </label>
+            <label className="studio-field">
+              <span>Cost ($)</span>
+              <input type="number" min="0" step="0.01" value={newItem.cost} onChange={(e) => setNewItem({ ...newItem, cost: e.target.value })} />
+            </label>
+            <label className="studio-field">
+              <span>Retail price ($)</span>
+              <input type="number" min="0" step="0.01" value={newItem.retail} onChange={(e) => setNewItem({ ...newItem, retail: e.target.value })} />
+            </label>
+            <label className="studio-field">
+              <span>Low-stock level</span>
+              <input type="number" min="0" step="1" value={newItem.par} onChange={(e) => setNewItem({ ...newItem, par: e.target.value })} />
+            </label>
+            <label className="studio-field">
+              <span>Supplier</span>
+              <input value={newItem.supplier} onChange={(e) => setNewItem({ ...newItem, supplier: e.target.value })} />
+            </label>
+          </div>
+          <div className="studio-card-foot">
+            <button className="studio-btn" onClick={addStockLine} disabled={newItem.name.trim().length < 2}>
+              Add stock line
+            </button>
+          </div>
+        </div>
+      )}
 
       {error && (
         <p className="studio-error" role="alert">
@@ -461,6 +548,20 @@ function AdminInventory() {
               />
             </label>
 
+            {move.kind === "sale" && (
+              <label className="studio-field">
+                <span>Sold for, each ($, optional)</span>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={move.price}
+                  onChange={(e) => setMove({ ...move, price: e.target.value })}
+                  placeholder="Normal retail price"
+                />
+              </label>
+            )}
+
             <label className="studio-field">
               <span>{move.kind === "adjustment" ? "Reason (required)" : "Note (optional)"}</span>
               <input
@@ -482,7 +583,7 @@ function AdminInventory() {
             <button className="studio-btn full" onClick={applyMove}>
               {move.kind === "count"
                 ? "Set counted quantity"
-                : move.kind === "receive"
+                : move.kind === "receive" || move.kind === "return"
                   ? "Add to stock"
                   : move.kind === "transfer"
                     ? "Transfer stock"

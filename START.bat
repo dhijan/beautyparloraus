@@ -1,12 +1,11 @@
 @echo off
 title Brow Beauty Hub - start
-rem Starts Docker (if needed), the preview database, API and website, then opens the site.
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\preview.ps1" start
+rem Starts the website, admin dashboard and database, then opens the website.
+cd /d "%~dp0"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\bbh.ps1" start
 if errorlevel 1 (
   echo.
-  echo Startup failed. Read the message above.
-  pause
-  exit /b 1
+  echo Something went wrong. Read the message above, or see OWNER_GUIDE.md.
 )
-timeout /t 8 >nul 2>nul
-exit /b 0
+echo.
+pause

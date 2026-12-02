@@ -12,6 +12,8 @@ import "./styles/admin.css";
 import "./styles/studio.css";
 import "./styles/bbh.css";
 import "./styles/booking.css";
+import "./styles/site-additions.css";
+import "./styles/console.css";
 
 import App from "./App";
 import { CartProvider } from "./lib/cart";

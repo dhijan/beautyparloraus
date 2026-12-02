@@ -5,7 +5,8 @@
 // their own studio.
 
 const pool = require("../config/db");
-const { STUDIOS } = require("../db/salon-data");
+const { studios, studioByKey, isStudio, publicStudio } = require("../services/locationService");
+const { slugify } = require("../db/migrations/002_categories");
 const {
   formatBlock,
   formatBooking,
@@ -27,12 +28,19 @@ const {
   sydneyNow,
   t2m,
 } = require("../utils/schedule");
-const { BookingError, changeBooking, placeBooking } = require("../services/bookingService");
+const {
+  BookingError,
+  changeBooking,
+  placeBooking,
+  recordStudioPayment,
+} = require("../services/bookingService");
+const { refundBookingPayment } = require("./bookingController");
+const { toCents } = require("../utils/schedule");
+const { isSafeUrl } = require("../utils/validate");
 const { scopeFor, canAccessStudio, actorOf } = require("../middleware/adminAuth");
 const { notifyBooking } = require("../utils/bookingEmails");
 const { audit } = require("../utils/audit");
 
-const STUDIO_KEYS = STUDIOS.map((s) => s.k);
 
 function sendError(res, next, error) {
   if (error instanceof BookingError) {
@@ -150,22 +158,34 @@ async function getBookingDetail(req, res, next) {
     }
 
     if (!canAccessStudio(req, booking.studio)) {
-      const studio = STUDIOS.find((s) => s.k === booking.studio);
+      const studio = studioByKey(booking.studio);
       return res.status(403).json({
         error: `This booking is for ${studio ? studio.short : "another studio"}.`,
       });
     }
 
-    const [treatments, staff] = await Promise.all([
-      getTreatments(),
+    const [treatments, staff, payments] = await Promise.all([
+      getTreatments({ includeArchived: true }),
       getStaff({ includeInactive: true }),
+      pool.query(
+        `SELECT * FROM booking_payments WHERE booking_ref = $1 ORDER BY created_at, id`,
+        [booking.ref]
+      ),
     ]);
 
     res.json({
       booking: await withItems(booking),
       treatment: treatments.find((t) => t.number === booking.treatment) || null,
       therapist: staff.find((s) => s.id === booking.staffId) || null,
-      studio: STUDIOS.find((s) => s.k === booking.studio) || null,
+      studio: publicStudio(studioByKey(booking.studio)),
+      payments: payments.rows.map((p) => ({
+        id: p.id,
+        kind: p.kind,
+        amount: Number(p.amount),
+        method: p.method,
+        recordedBy: p.recorded_by,
+        createdAt: p.created_at,
+      })),
       today: sydneyNow().date,
     });
   } catch (error) {
@@ -410,7 +430,7 @@ async function addClientNote(req, res, next) {
 async function getRoster(req, res, next) {
   try {
     res.json({
-      staff: await getStaff({ studio: scopeFor(req) }),
+      staff: await getStaff({ studio: scopeFor(req), includeInactive: req.query.all === "1" }),
       hourOptions: SHIFT_HOURS,
     });
   } catch (error) {
@@ -497,18 +517,26 @@ async function updateStaffHours(req, res, next) {
   }
 }
 
-/** Sets which treatment categories a therapist is qualified for. */
+/**
+ * Sets which service categories a therapist is qualified for. Takes category
+ * ids (categoryIds); older clients may still send category names (cats).
+ */
 async function updateStaffSkills(req, res, next) {
   try {
-    const cats = req.body?.cats;
+    const { categoryIds, cats } = req.body || {};
+    const all = await pool.query(`SELECT id, name FROM categories WHERE kind = 'service'`);
 
-    if (!Array.isArray(cats) || cats.some((c) => typeof c !== "string")) {
-      return res.status(400).json({ error: "cats must be a list of treatment categories" });
+    let ids;
+    if (Array.isArray(categoryIds)) {
+      const known = new Set(all.rows.map((r) => r.id));
+      ids = [...new Set(categoryIds.map(Number))].filter((id) => known.has(id));
+    } else if (Array.isArray(cats) && cats.every((c) => typeof c === "string")) {
+      const byName = Object.fromEntries(all.rows.map((r) => [r.name, r.id]));
+      ids = [...new Set(cats.map((c) => byName[c.trim()]).filter(Boolean))];
+    } else {
+      return res.status(400).json({ error: "Send the list of categories this therapist can do" });
     }
-
-    const labels = await pool.query(`SELECT DISTINCT label FROM treatments`);
-    const known = new Set(labels.rows.map((r) => r.label));
-    const clean = [...new Set(cats.map((c) => c.trim()))].filter((c) => known.has(c));
+    const clean = all.rows.filter((r) => ids.includes(r.id)).map((r) => r.name);
 
     const current = await pool.query(`SELECT studio FROM staff WHERE id = $1`, [req.params.id]);
     if (current.rowCount === 0) {
@@ -518,10 +546,14 @@ async function updateStaffSkills(req, res, next) {
       return res.status(403).json({ error: "That therapist works at another studio" });
     }
 
-    const updated = await pool.query(`UPDATE staff SET cats = $2 WHERE id = $1 RETURNING *`, [
+    await pool.query(`UPDATE staff SET cats = $2, category_ids = $3 WHERE id = $1`, [
       req.params.id,
       JSON.stringify(clean),
+      JSON.stringify(ids),
     ]);
+    const [updated] = await getStaff({ includeInactive: true }).then((list) =>
+      list.filter((t) => t.id === req.params.id)
+    );
 
     await audit(req, {
       action: "staff.skills",
@@ -531,7 +563,7 @@ async function updateStaffSkills(req, res, next) {
       details: { cats: clean },
     });
 
-    res.json(formatStaff(updated.rows[0]));
+    res.json(updated);
   } catch (error) {
     next(error);
   }
@@ -539,13 +571,43 @@ async function updateStaffSkills(req, res, next) {
 
 async function getMenu(req, res, next) {
   try {
-    res.json(await getTreatments());
+    res.json(await getTreatments({ includeArchived: req.query.archived === "1" }));
   } catch (error) {
     next(error);
   }
 }
 
-function checkTreatmentFields({ dur, price, title, label }, { creating }) {
+/**
+ * The service category a treatment belongs to: by id, or (older clients) by
+ * name, creating the category if it does not exist yet.
+ */
+async function resolveServiceCategory(db, { categoryId, label }) {
+  if (categoryId !== undefined && categoryId !== null && categoryId !== "") {
+    const found = await db.query(`SELECT * FROM categories WHERE id = $1 AND kind = 'service'`, [
+      Number(categoryId),
+    ]);
+    if (!found.rows[0]) throw new BookingError(400, "Choose a service category");
+    return found.rows[0];
+  }
+  const name = String(label || "").trim().slice(0, 120);
+  if (!name) return null;
+  const found = await db.query(
+    `SELECT * FROM categories WHERE kind = 'service' AND lower(name) = lower($1) ORDER BY id LIMIT 1`,
+    [name]
+  );
+  if (found.rows[0]) return found.rows[0];
+  const created = await db.query(
+    `INSERT INTO categories (kind, slug, name, display_order)
+     VALUES ('service', $1, $2, (SELECT COALESCE(MAX(display_order), 0) + 1 FROM categories WHERE kind = 'service'))
+     ON CONFLICT (kind, slug) DO UPDATE SET updated_at = NOW()
+     RETURNING *`,
+    [slugify(name), name.toUpperCase()]
+  );
+  return created.rows[0];
+}
+
+function checkTreatmentFields(body, { creating }) {
+  const { dur, price, title, imageUrl, displayOrder, locations } = body;
   if (creating || dur !== undefined) {
     const n = Number(dur);
     if (!Number.isInteger(n) || n < 5 || n > 480 || n % 5 !== 0) {
@@ -561,29 +623,44 @@ function checkTreatmentFields({ dur, price, title, label }, { creating }) {
   if ((creating || title !== undefined) && !String(title || "").trim()) {
     return "Treatment name cannot be empty";
   }
-  if ((creating || label !== undefined) && !String(label || "").trim()) {
-    return "Category cannot be empty";
+  if (creating && !body.categoryId && !String(body.label || "").trim()) {
+    return "Choose a category";
+  }
+  if (imageUrl !== undefined && !isSafeUrl(imageUrl)) {
+    return "Choose the picture from the Media Library";
+  }
+  if (displayOrder !== undefined && (!Number.isInteger(Number(displayOrder)) || Number(displayOrder) < 0)) {
+    return "Display order must be a whole number";
+  }
+  if (locations !== undefined) {
+    if (!Array.isArray(locations) || locations.some((k) => !isStudio(k, { includeInactive: true }))) {
+      return "Choose valid locations";
+    }
   }
   return null;
 }
 
 async function updateTreatment(req, res, next) {
   try {
-    const { dur, price, isActive, title, label, description } = req.body || {};
+    const body = req.body || {};
+    const { dur, price, isActive, title, description, imageUrl, displayOrder, locations, archived } = body;
 
-    const problem = checkTreatmentFields(req.body || {}, { creating: false });
+    const problem = checkTreatmentFields(body, { creating: false });
     if (problem) return res.status(400).json({ error: problem });
 
-    const before = await pool.query(`SELECT * FROM treatments WHERE number = $1`, [
-      req.params.number,
-    ]);
+    const before = await pool.query(`SELECT * FROM treatments WHERE number = $1`, [req.params.number]);
 
     if (before.rowCount === 0) {
       return res.status(404).json({ error: "Unknown treatment" });
     }
 
+    const category =
+      body.categoryId !== undefined || body.label !== undefined
+        ? await resolveServiceCategory(pool, body)
+        : null;
+
     // Existing appointments keep the price and duration they were booked at.
-    const updated = await pool.query(
+    await pool.query(
       `
       UPDATE treatments
       SET dur = COALESCE($2, dur),
@@ -591,9 +668,15 @@ async function updateTreatment(req, res, next) {
           is_active = COALESCE($4, is_active),
           title = COALESCE($5, title),
           label = COALESCE($6, label),
-          description = COALESCE($7, description)
+          category_id = COALESCE($7, category_id),
+          description = COALESCE($8, description),
+          image_url = COALESCE($9, image_url),
+          display_order = COALESCE($10, display_order),
+          locations = COALESCE($11, locations),
+          archived_at = CASE WHEN $12::boolean IS NULL THEN archived_at
+                             WHEN $12 THEN COALESCE(archived_at, NOW()) ELSE NULL END,
+          updated_at = NOW()
       WHERE number = $1
-      RETURNING *
       `,
       [
         req.params.number,
@@ -601,13 +684,18 @@ async function updateTreatment(req, res, next) {
         price === undefined ? null : Math.round(Number(price) * 100) / 100,
         isActive === undefined ? null : Boolean(isActive),
         title === undefined ? null : String(title).trim().slice(0, 160),
-        label === undefined ? null : String(label).trim().toUpperCase().slice(0, 80),
+        category ? category.name : null,
+        category ? category.id : null,
         description === undefined ? null : String(description).trim().slice(0, 2000),
+        imageUrl === undefined ? null : String(imageUrl).trim(),
+        displayOrder === undefined ? null : Number(displayOrder),
+        locations === undefined ? null : JSON.stringify([...new Set(locations)]),
+        typeof archived === "boolean" ? archived : null,
       ]
     );
 
     const was = formatTreatment(before.rows[0]);
-    const now = formatTreatment(updated.rows[0]);
+    const now = (await getTreatments({ includeArchived: true })).find((t) => t.number === req.params.number);
 
     await audit(req, {
       action: "treatment.update",
@@ -617,12 +705,13 @@ async function updateTreatment(req, res, next) {
         price: was.price !== now.price ? [was.price, now.price] : undefined,
         dur: was.dur !== now.dur ? [was.dur, now.dur] : undefined,
         isActive: was.isActive !== now.isActive ? now.isActive : undefined,
+        archived: typeof archived === "boolean" ? archived : undefined,
       },
     });
 
     res.json(now);
   } catch (error) {
-    next(error);
+    sendError(res, next, error);
   }
 }
 
@@ -632,24 +721,34 @@ async function createTreatment(req, res, next) {
     const problem = checkTreatmentFields(body, { creating: true });
     if (problem) return res.status(400).json({ error: problem });
 
+    const category = await resolveServiceCategory(pool, body);
+
     const inserted = await pool.query(
       `
-      INSERT INTO treatments (number, label, title, dur, price, description, is_active)
-      SELECT LPAD((COALESCE(MAX(number::int), 0) + 1)::text, 2, '0'), $1, $2, $3, $4, $5, TRUE
+      INSERT INTO treatments (number, label, category_id, title, dur, price, description, is_active,
+                              image_url, display_order, locations)
+      SELECT LPAD((COALESCE(MAX(number::int), 0) + 1)::text, 2, '0'), $1, $2, $3, $4, $5, $6, TRUE,
+             $7, COALESCE($8, COALESCE(MAX(number::int), 0) + 1), $9
       FROM treatments
       WHERE number ~ '^[0-9]+$'
-      RETURNING *
+      RETURNING number
       `,
       [
-        String(body.label).trim().toUpperCase().slice(0, 80),
+        category.name,
+        category.id,
         String(body.title).trim().slice(0, 160),
         Number(body.dur),
         Math.round(Number(body.price) * 100) / 100,
         String(body.description || "").trim().slice(0, 2000),
+        String(body.imageUrl || "").trim(),
+        body.displayOrder === undefined || body.displayOrder === "" ? null : Number(body.displayOrder),
+        JSON.stringify(Array.isArray(body.locations) ? [...new Set(body.locations)] : []),
       ]
     );
 
-    const created = formatTreatment(inserted.rows[0]);
+    const created = (await getTreatments({ includeArchived: true })).find(
+      (t) => t.number === inserted.rows[0].number
+    );
 
     await audit(req, {
       action: "treatment.create",
@@ -660,7 +759,7 @@ async function createTreatment(req, res, next) {
 
     res.status(201).json(created);
   } catch (error) {
-    next(error);
+    sendError(res, next, error);
   }
 }
 
@@ -706,7 +805,7 @@ async function createBlock(req, res, next) {
       return res.status(400).json({ error: "The end time must be after the start" });
     }
 
-    if (studio !== "all" && !STUDIO_KEYS.includes(studio)) {
+    if (studio !== "all" && !isStudio(studio)) {
       return res.status(400).json({ error: "Unknown studio" });
     }
 
@@ -827,7 +926,7 @@ async function getReports(req, res, next) {
           COALESCE(SUM(price) FILTER (WHERE status = 'confirmed'), 0) AS booked_revenue,
           COUNT(*) FILTER (WHERE status = 'confirmed')::int AS confirmed_count,
           COUNT(*) FILTER (WHERE status IN ('cancelled', 'declined'))::int AS lost_count,
-          COALESCE(SUM(deposit) FILTER (WHERE paid), 0) AS deposits_taken,
+          COALESCE(SUM(online_amount) FILTER (WHERE paid_online_at IS NOT NULL), 0) AS deposits_taken,
           COUNT(*)::int AS total_count
         FROM bookings
         WHERE ($1::text IS NULL OR studio = $1) AND ${range}
@@ -917,7 +1016,7 @@ async function getReports(req, res, next) {
         shopRevenue: req.admin.role === "owner" ? Number(shop.rows[0].revenue) : null,
         shopOrders: req.admin.role === "owner" ? shop.rows[0].orders : null,
       },
-      studios: STUDIOS.filter((s) => !studio || s.k === studio).map((s) => ({
+      studios: studios().filter((s) => !studio || s.k === studio).map((s) => ({
         key: s.k,
         name: s.short,
         revenue: studioRevenue[s.k] || 0,
@@ -950,7 +1049,7 @@ async function getStudios(req, res, next) {
     const studio = scopeFor(req);
 
     res.json({
-      studios: STUDIOS,
+      studios: studios().map(publicStudio),
       treatments: await getTreatments(),
       staff: await getStaff({ studio }),
       times: TIMES,
@@ -1003,7 +1102,262 @@ async function getAuditLog(req, res, next) {
   }
 }
 
+/* ------------------------------------------------------------ bookings */
+
+const PAYMENT_FILTERS = ["unpaid", "deposit_paid", "paid", "partially_refunded", "refunded", "balance_due"];
+
+/**
+ * Bookings list for the Bookings screen: a date range, location, status,
+ * payment status and a search across reference, name, phone and email.
+ */
+async function listBookings(req, res, next) {
+  try {
+    const studio = scopeFor(req);
+    const today = sydneyNow().date;
+    const from = isRealDate(req.query.from) ? req.query.from : today;
+    const to = isRealDate(req.query.to) ? req.query.to : null;
+    const status = typeof req.query.status === "string" && req.query.status ? req.query.status : null;
+    const payment = PAYMENT_FILTERS.includes(req.query.payment) ? req.query.payment : null;
+    const q = String(req.query.q || "").trim().slice(0, 80);
+
+    const result = await pool.query(
+      `
+      SELECT b.*, s.name AS staff_name
+      FROM bookings b
+      JOIN staff s ON s.id = b.staff_id
+      WHERE ($1::text IS NULL OR b.studio = $1)
+        AND b.booking_date >= $2
+        AND ($3::date IS NULL OR b.booking_date <= $3)
+        AND ($4::text IS NULL OR b.status = $4)
+        AND ($5::text IS NULL
+             OR ($5 = 'balance_due' AND b.price > b.amount_paid AND b.status IN ('pending', 'confirmed', 'completed'))
+             OR b.payment_status = $5)
+        AND ($6 = '' OR b.ref ILIKE $7 OR b.client_name ILIKE $7 OR b.client_phone ILIKE $7 OR b.client_email ILIKE $7)
+      ORDER BY b.booking_date, b.booking_time
+      LIMIT 300
+      `,
+      [studio, q ? "2000-01-01" : from, to, status, payment, q, `%${q}%`]
+    );
+
+    const rows = await withItems(
+      result.rows.map((row) => ({ ...formatBooking(row), staffName: row.staff_name }))
+    );
+    res.json(rows);
+  } catch (error) {
+    next(error);
+  }
+}
+
+/* ------------------------------------------------------- staff members */
+
+function cleanStaffFields(body, { creating }) {
+  const out = {};
+  if (creating || body.name !== undefined) {
+    const name = String(body.name || "").trim().replace(/\s+/g, " ");
+    if (name.length < 2 || name.length > 80) throw new BookingError(400, "Enter the therapist's name");
+    out.name = name;
+  }
+  if (creating || body.role !== undefined) {
+    out.role = String(body.role || "").trim().slice(0, 120) || "Beauty therapist";
+  }
+  if (creating || body.studio !== undefined) {
+    if (!isStudio(body.studio)) throw new BookingError(400, "Choose the location they work at");
+    out.studio = body.studio;
+  }
+  if (body.isActive !== undefined) out.is_active = Boolean(body.isActive);
+  return out;
+}
+
+/** Adds a therapist. New starters get the standard trading hours to edit. */
+async function createStaff(req, res, next) {
+  try {
+    const fields = cleanStaffFields(req.body || {}, { creating: true });
+    if (!canAccessStudio(req, fields.studio)) {
+      return res.status(403).json({ error: "You can only add staff to your own studio" });
+    }
+
+    const { TRADING_HOURS } = require("../db/salon-data");
+    const categoryIds = Array.isArray(req.body?.categoryIds) ? req.body.categoryIds.map(Number) : [];
+
+    const client = await pool.connect();
+    let id;
+    try {
+      await client.query("BEGIN");
+      await client.query(`LOCK TABLE staff IN SHARE ROW EXCLUSIVE MODE`);
+      const next = await client.query(
+        `SELECT COALESCE(MAX(substring(id from 2)::int), 0) + 1 AS n FROM staff WHERE id ~ '^s[0-9]+$'`
+      );
+      id = `s${next.rows[0].n}`;
+      const known = await client.query(
+        `SELECT id, name FROM categories WHERE kind = 'service' AND id = ANY($1)`,
+        [categoryIds]
+      );
+      await client.query(
+        `INSERT INTO staff (id, name, role, studio, cats, category_ids, hours)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [
+          id,
+          fields.name,
+          fields.role,
+          fields.studio,
+          JSON.stringify(known.rows.map((r) => r.name)),
+          JSON.stringify(known.rows.map((r) => r.id)),
+          JSON.stringify(TRADING_HOURS),
+        ]
+      );
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+
+    await audit(req, { action: "staff.create", entity: "staff", entityId: id, studio: fields.studio, details: fields });
+    const created = (await getStaff({ includeInactive: true })).find((s) => s.id === id);
+    res.status(201).json(created);
+  } catch (error) {
+    sendError(res, next, error);
+  }
+}
+
+/**
+ * Edits a therapist's name, title or location, or deactivates them.
+ * Deactivated therapists keep their history but take no new bookings.
+ */
+async function updateStaff(req, res, next) {
+  try {
+    const current = await pool.query(`SELECT * FROM staff WHERE id = $1`, [req.params.id]);
+    if (current.rowCount === 0) return res.status(404).json({ error: "Unknown therapist" });
+    if (!canAccessStudio(req, current.rows[0].studio)) {
+      return res.status(403).json({ error: "That therapist works at another studio" });
+    }
+
+    const fields = cleanStaffFields(req.body || {}, { creating: false });
+    if (fields.studio && fields.studio !== current.rows[0].studio && req.admin.role !== "owner") {
+      return res.status(403).json({ error: "Only the owner can move staff between locations" });
+    }
+    const keys = Object.keys(fields);
+    if (!keys.length) return res.status(400).json({ error: "Nothing to change" });
+
+    await pool.query(
+      `UPDATE staff SET ${keys.map((k, i) => `${k} = $${i + 2}`).join(", ")} WHERE id = $1`,
+      [req.params.id, ...keys.map((k) => fields[k])]
+    );
+
+    // Appointments still in the diary for someone who has left or moved.
+    const upcoming = await pool.query(
+      `SELECT ref, booking_date, booking_time, client_name FROM bookings
+       WHERE staff_id = $1 AND status IN ('pending', 'confirmed', 'awaiting_payment')
+         AND booking_date >= CURRENT_DATE
+       ORDER BY booking_date, booking_time`,
+      [req.params.id]
+    );
+
+    await audit(req, {
+      action: "staff.update",
+      entity: "staff",
+      entityId: req.params.id,
+      studio: current.rows[0].studio,
+      details: fields,
+    });
+
+    const updated = (await getStaff({ includeInactive: true })).find((s) => s.id === req.params.id);
+    res.json({
+      ...updated,
+      upcoming:
+        fields.is_active === false || (fields.studio && fields.studio !== current.rows[0].studio)
+          ? upcoming.rows.map((b) => ({
+              ref: b.ref,
+              date: String(b.booking_date).slice(0, 10),
+              time: String(b.booking_time).slice(0, 5),
+              name: b.client_name,
+            }))
+          : [],
+    });
+  } catch (error) {
+    sendError(res, next, error);
+  }
+}
+
+/* ---------------------------------------------------- booking payments */
+
+/** Staff record the remaining balance (or part of it) taken at the studio. */
+async function recordBookingPayment(req, res, next) {
+  try {
+    const booking = await recordStudioPayment(
+      req.params.ref,
+      { amount: req.body?.amount, method: req.body?.method, actor: actorOf(req) },
+      (studio) => canAccessStudio(req, studio)
+    );
+
+    await audit(req, {
+      action: "booking.payment",
+      entity: "booking",
+      entityId: booking.ref,
+      studio: booking.studio,
+      details: { amount: Number(req.body?.amount), method: req.body?.method },
+    });
+
+    res.json(booking);
+  } catch (error) {
+    sendError(res, next, error);
+  }
+}
+
+/** Refunds part or all of what a guest paid online, through Stripe. */
+async function refundBooking(req, res, next) {
+  try {
+    const booking = await getBookingByRef(req.params.ref);
+    if (!booking) return res.status(404).json({ error: "No booking found for that code" });
+    if (!canAccessStudio(req, booking.studio)) {
+      return res.status(403).json({ error: "That booking belongs to another studio" });
+    }
+    if (!booking.stripePaymentIntent) {
+      return res.status(409).json({
+        error: "Only online payments can be refunded here. Refund cash or card payments at the counter.",
+      });
+    }
+
+    const refundable =
+      Math.min(toCents(booking.onlineAmount) || toCents(booking.amountPaid), toCents(booking.amountPaid)) -
+      toCents(booking.amountRefunded);
+    const requested =
+      req.body?.amount === undefined || req.body?.amount === null || req.body?.amount === ""
+        ? refundable
+        : toCents(req.body.amount);
+
+    if (!Number.isInteger(requested) || requested <= 0 || requested > refundable) {
+      return res.status(400).json({ error: `Refund between $0.01 and $${(refundable / 100).toFixed(2)}` });
+    }
+
+    const updated = await refundBookingPayment(
+      await withItems(booking),
+      requested,
+      `Refunded by ${actorOf(req)}`
+    );
+
+    await audit(req, {
+      action: "booking.refund",
+      entity: "booking",
+      entityId: booking.ref,
+      studio: booking.studio,
+      details: { amount: requested / 100 },
+    });
+
+    if (updated) notifyBooking("refunded", updated);
+    res.json(updated || (await withItems(await getBookingByRef(booking.ref))));
+  } catch (error) {
+    sendError(res, next, error);
+  }
+}
+
 module.exports = {
+  listBookings,
+  createStaff,
+  updateStaff,
+  recordBookingPayment,
+  refundBooking,
   getDayView,
   getRequests,
   getBookingDetail,

@@ -15,19 +15,24 @@
     "db:seed": "node src/db/migrate.js",
     "db:salon": "node src/db/seed-salon.js",
     "db:products": "node src/db/build-products.js && node scripts/run-psql.js src/db/products.sql",
-    "admin:user": "node scripts/create-admin-user.js"
+    "admin:user": "node scripts/create-admin-user.js",
+    "test:upgrade": "node tests/upgrade.test.js",
+    "db:status": "node src/db/migrate.js --status"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1181.0",
     "cors": "^2.8.6",
     "dotenv": "^17.4.2",
     "express": "^5.2.1",
     "express-rate-limit": "^8.5.1",
     "helmet": "^8.1.0",
     "jsonwebtoken": "^9.0.3",
+    "multer": "^2.5.0",
     "pg": "^8.20.0",
+    "sharp": "^0.35.6",
     "stripe": "^22.3.2"
   },
   "devDependencies": {

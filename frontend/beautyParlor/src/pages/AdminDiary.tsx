@@ -1,3 +1,4 @@
+import { Link } from "react-router-dom";
 import { useCallback, useEffect, useState } from "react";
 
 import {
@@ -13,6 +14,7 @@ import StudioBar from "../components/admin/StudioBar";
 import { useStudioScope } from "../lib/studioScope";
 import QrScanner from "../components/admin/QrScanner";
 import {
+  PAYMENT_LABEL,
   STATUS_LABEL,
   addDays,
   dLabel,
@@ -611,7 +613,7 @@ function AdminDiary() {
                 { k: "Reference", v: selected.ref },
                 {
                   k: "Payment",
-                  v: `${selected.paid ? `${money(selected.deposit)} deposit paid` : "Unpaid"} · ${money(selected.price)} total`,
+                  v: `${PAYMENT_LABEL[selected.paymentStatus] || "Unpaid"} · paid ${money(selected.amountPaid || 0)} of ${money(selected.price)}${selected.balanceDue > 0 && ["pending", "confirmed", "completed"].includes(selected.status) ? ` · ${money(selected.balanceDue)} due` : ""}`,
                 },
                 {
                   k: "Channel",
@@ -683,6 +685,10 @@ function AdminDiary() {
                 </button>
               </div>
             )}
+
+            <Link className="studio-btn ghost full" style={{ marginTop: 12 }} to={`/admin/bookings?ref=${selected.ref}`}>
+              Payments: record balance or refund
+            </Link>
           </aside>
         )}
       </div>

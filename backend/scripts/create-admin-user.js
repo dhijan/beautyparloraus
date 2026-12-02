@@ -1,6 +1,6 @@
 // Creates a named console account, or resets an existing one's password.
 //
-//   npm run admin:user -- --username simran --role owner --name "Simran"
+//   npm run admin:user -- --username simran --role owner --name "Simran" --email simran@example.com
 //   npm run admin:user -- --username nadia --role manager --studio R
 //   npm run admin:user -- --username tara --role staff --studio H2
 //
@@ -14,7 +14,7 @@ const crypto = require("crypto");
 const pool = require("../src/config/db");
 const { migrate } = require("../src/db/migrate");
 const { hashPassword, passwordProblem } = require("../src/utils/password");
-const { STUDIOS } = require("../src/db/salon-data");
+const { loadLocations, studioKeys } = require("../src/services/locationService");
 
 function arg(name) {
   const at = process.argv.indexOf(`--${name}`);
@@ -26,15 +26,14 @@ async function main() {
   const role = String(arg("role") || "staff");
   const studio = role === "owner" ? null : arg("studio");
   const name = arg("name") || username;
+  const email = String(arg("email") || "").trim().toLowerCase();
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) throw new Error("--email is not a valid address");
 
   if (!/^[a-z0-9._-]{3,40}$/.test(username)) {
     throw new Error("--username must be 3-40 characters: letters, numbers, dot, dash or underscore");
   }
   if (!["owner", "manager", "staff"].includes(role)) {
     throw new Error("--role must be owner, manager or staff");
-  }
-  if (role !== "owner" && !STUDIOS.some((s) => s.k === studio)) {
-    throw new Error(`--studio must be one of ${STUDIOS.map((s) => s.k).join(", ")}`);
   }
 
   const generated = !process.env.NEW_ADMIN_PASSWORD;
@@ -44,13 +43,21 @@ async function main() {
   if (problem) throw new Error(problem);
 
   await migrate({ seed: false, log: () => {} });
+  await loadLocations();
+  if (role !== "owner" && !studioKeys({ includeInactive: true }).includes(studio)) {
+    throw new Error(`--studio must be one of ${studioKeys({ includeInactive: true }).join(", ")}`);
+  }
 
   const result = await pool.query(
     `
-    INSERT INTO admin_users (username, display_name, password_hash, role, studio)
-    VALUES ($1, $2, $3, $4, $5)
+    INSERT INTO admin_users (username, display_name, password_hash, role, studio, email, password_changed_at)
+    VALUES ($1, $2, $3, $4, $5, $6, NOW())
     ON CONFLICT (username) DO UPDATE
       SET password_hash = EXCLUDED.password_hash,
+          email = CASE WHEN EXCLUDED.email <> '' THEN EXCLUDED.email ELSE admin_users.email END,
+          failed_logins = 0,
+          locked_until = NULL,
+          password_changed_at = NOW(),
           role = EXCLUDED.role,
           studio = EXCLUDED.studio,
           display_name = EXCLUDED.display_name,
@@ -58,7 +65,7 @@ async function main() {
           token_version = admin_users.token_version + 1
     RETURNING (xmax = 0) AS created
     `,
-    [username, name, await hashPassword(password), role, studio]
+    [username, name, await hashPassword(password), role, studio, email]
   );
 
   console.log(

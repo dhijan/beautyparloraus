@@ -12,6 +12,8 @@ export interface CartLine {
   price: number;
   qty: number;
   imageUrl?: string | null;
+  /** Units available when added; the server re-checks at checkout. */
+  max?: number;
 }
 
 interface CartValue {
@@ -20,7 +22,7 @@ interface CartValue {
   subtotal: number;
   open: boolean;
   setOpen: (open: boolean) => void;
-  add: (line: Omit<CartLine, "qty">, qty?: number) => void;
+  add: (line: Omit<CartLine, "qty" | "max">, qty?: number, available?: number) => void;
   setQty: (id: number, qty: number) => void;
   remove: (id: number) => void;
   clear: () => void;
@@ -98,21 +100,22 @@ export function CartProvider({ children }: { children: ReactNode }) {
       subtotal: lines.reduce((n, l) => n + l.price * l.qty, 0),
       open,
       setOpen,
-      add: (line, qty = 1) =>
+      add: (line, qty = 1, available) =>
         setLines((current) => {
+          const max = Math.max(1, Math.min(MAX_QTY, available ?? MAX_QTY));
           const existing = current.find((l) => l.id === line.id);
           if (existing) {
             return current.map((l) =>
-              l.id === line.id ? { ...l, ...line, qty: Math.min(MAX_QTY, l.qty + qty) } : l
+              l.id === line.id ? { ...l, ...line, max, qty: Math.min(max, l.qty + qty) } : l
             );
           }
-          return [...current, { ...line, qty: Math.min(MAX_QTY, qty) }];
+          return [...current, { ...line, max, qty: Math.min(max, qty) }];
         }),
       setQty: (id, qty) =>
         setLines((current) =>
           qty <= 0
             ? current.filter((l) => l.id !== id)
-            : current.map((l) => (l.id === id ? { ...l, qty: Math.min(MAX_QTY, qty) } : l))
+            : current.map((l) => (l.id === id ? { ...l, qty: Math.min(l.max ?? MAX_QTY, MAX_QTY, qty) } : l))
         ),
       remove: (id) => setLines((current) => current.filter((l) => l.id !== id)),
       // A finished order starts a fresh checkout next time.

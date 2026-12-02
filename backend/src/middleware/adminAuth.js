@@ -49,7 +49,7 @@ async function fromToken(token) {
   // the token alone is not enough.
   if (decoded.src === "db") {
     const result = await pool.query(
-      `SELECT id, username, display_name, role, studio, is_active, token_version
+      `SELECT id, username, display_name, email, role, studio, is_active, token_version
        FROM admin_users WHERE id = $1`,
       [Number(decoded.sub)]
     );
@@ -61,6 +61,7 @@ async function fromToken(token) {
       id: row.id,
       username: row.username,
       name: row.display_name || row.username,
+      email: row.email || "",
       role: row.role,
       studio: row.studio,
       source: "db",

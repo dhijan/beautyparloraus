@@ -4,13 +4,24 @@
 // Runs automatically when the API starts (set AUTO_MIGRATE=false to opt out),
 // and by hand with:
 //
-//   npm run db:setup
+//   npm run db:setup      schema + migrations + starter data
+//   npm run db:migrate    schema + migrations only
+//   npm run db:status     list applied and pending migrations
 //
-// Every SQL file it runs is idempotent and additive. It never drops tables or
-// deletes rows, so it is safe against a production database. This replaces
-// the Docker initdb mounts, which skipped salon.sql (schema.sql pulls it in
-// with \ir, and that file was never mounted into the container) and only ever
-// ran on a brand-new volume.
+// Order of work, all under one advisory lock so two API containers starting at
+// once cannot race:
+//
+//   1. schema.sql         the original baseline. Idempotent and additive, so it
+//                         is safe on a brand-new and on a years-old database.
+//   2. legacy seed        starter rows (menu, roster, catalogue) into EMPTY
+//                         tables only, in the original shape.
+//   3. migrations/NNN_*   versioned upgrades, each applied exactly once inside
+//                         its own transaction and recorded in
+//                         schema_migrations. A fresh install therefore walks
+//                         exactly the same upgrade path as an existing site.
+//   4. content defaults   any website content section that does not exist yet.
+//
+// Nothing here drops tables or deletes business rows.
 
 require("../config/env");
 
@@ -18,8 +29,11 @@ const fs = require("fs");
 const path = require("path");
 const pool = require("../config/db");
 const { TREATMENTS, STAFF, INVENTORY } = require("./salon-data");
+const { CONTENT_DEFAULTS } = require("./content-defaults");
 
 const DB_DIR = __dirname;
+const MIGRATIONS_DIR = path.join(DB_DIR, "migrations");
+const LOCK_ID = 727274;
 
 /** Reads a psql script and inlines its `\ir file.sql` includes. */
 function loadSql(file, seen = new Set()) {
@@ -86,22 +100,82 @@ async function seedSalon(client, log) {
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
         ON CONFLICT (id) DO NOTHING
         `,
-        [
-          i.id,
-          i.name,
-          i.cat,
-          i.sku,
-          i.unit,
-          i.cost,
-          i.retail,
-          i.par,
-          i.supplier,
-          JSON.stringify(i.stock),
-        ]
+        [i.id, i.name, i.cat, i.sku, i.unit, i.cost, i.retail, i.par, i.supplier, JSON.stringify(i.stock)]
       );
     }
     log(`Seeded ${INVENTORY.length} stock items.`);
   }
+}
+
+/** Migration files in apply order: 001_name.sql or 001_name.js. */
+function listMigrations() {
+  if (!fs.existsSync(MIGRATIONS_DIR)) return [];
+  return fs
+    .readdirSync(MIGRATIONS_DIR)
+    .filter((f) => /^\d{3}_[a-z0-9_]+\.(sql|js)$/.test(f))
+    .sort()
+    .map((file) => ({ id: file.replace(/\.(sql|js)$/, ""), file }));
+}
+
+async function ensureMigrationTable(client) {
+  await client.query(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      id VARCHAR(120) PRIMARY KEY,
+      applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+}
+
+async function appliedMigrations(client) {
+  const result = await client.query(`SELECT id FROM schema_migrations`);
+  return new Set(result.rows.map((r) => r.id));
+}
+
+/** Applies each pending migration in its own transaction. */
+async function runMigrations(client, log) {
+  await ensureMigrationTable(client);
+  const done = await appliedMigrations(client);
+  const pending = listMigrations().filter((m) => !done.has(m.id));
+
+  for (const migration of pending) {
+    const full = path.join(MIGRATIONS_DIR, migration.file);
+    await client.query("BEGIN");
+    try {
+      if (migration.file.endsWith(".sql")) {
+        await client.query(fs.readFileSync(full, "utf8"));
+      } else {
+        // eslint-disable-next-line global-require
+        const mod = require(full);
+        await mod.up(client, { log });
+      }
+      await client.query(`INSERT INTO schema_migrations (id) VALUES ($1)`, [migration.id]);
+      await client.query("COMMIT");
+      log(`Applied migration ${migration.id}.`);
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      error.message = `Migration ${migration.id} failed: ${error.message}`;
+      throw error;
+    }
+  }
+
+  return pending.length;
+}
+
+/** Adds any website content section that does not exist yet. Never overwrites. */
+async function seedContent(client, log) {
+  let added = 0;
+  for (const [key, value] of Object.entries(CONTENT_DEFAULTS)) {
+    const result = await client.query(
+      `
+      INSERT INTO site_content (key, draft, published, published_at, published_by, updated_by)
+      VALUES ($1, $2, $2, NOW(), 'setup', 'setup')
+      ON CONFLICT (key) DO NOTHING
+      `,
+      [key, JSON.stringify(value)]
+    );
+    added += result.rowCount;
+  }
+  if (added) log(`Added ${added} website content section(s).`);
 }
 
 /**
@@ -111,11 +185,9 @@ async function migrate({ seed = true, log = console.log } = {}) {
   const client = await pool.connect();
 
   try {
-    // One migration at a time, even with several API containers starting.
-    await client.query("SELECT pg_advisory_lock(727274)");
+    await client.query("SELECT pg_advisory_lock($1)", [LOCK_ID]);
 
     await client.query(loadSql(path.join(DB_DIR, "schema.sql")));
-    log("Database schema is up to date.");
 
     if (seed) {
       await client.query(loadSql(path.join(DB_DIR, "seed.sql")));
@@ -127,16 +199,38 @@ async function migrate({ seed = true, log = console.log } = {}) {
 
       await seedSalon(client, log);
     }
+
+    const applied = await runMigrations(client, log);
+    if (!applied) log("Database schema is up to date.");
+
+    await seedContent(client, log);
   } finally {
-    await client.query("SELECT pg_advisory_unlock(727274)").catch(() => {});
+    await client.query("SELECT pg_advisory_unlock($1)", [LOCK_ID]).catch(() => {});
     client.release();
   }
 }
 
-module.exports = { migrate, loadSql };
+async function status() {
+  const client = await pool.connect();
+  try {
+    await ensureMigrationTable(client);
+    const done = await appliedMigrations(client);
+    for (const m of listMigrations()) {
+      console.log(`${done.has(m.id) ? "applied" : "PENDING"}  ${m.id}`);
+    }
+  } finally {
+    client.release();
+  }
+}
+
+module.exports = { migrate, loadSql, listMigrations };
 
 if (require.main === module) {
-  migrate({ seed: !process.argv.includes("--no-seed") })
+  const job = process.argv.includes("--status")
+    ? status()
+    : migrate({ seed: !process.argv.includes("--no-seed") });
+
+  job
     .then(() => console.log("Done."))
     .catch((error) => {
       console.error(error.message);

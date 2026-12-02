@@ -8,17 +8,17 @@
 // so the log always adds up.
 
 const pool = require("../config/db");
-const { STUDIOS } = require("../db/salon-data");
+const { studios, studioKeys, studioShort, isStudio } = require("../services/locationService");
 const { fromSqlDate } = require("../utils/schedule");
 const { scopeFor, canAccessStudio, actorOf } = require("../middleware/adminAuth");
 const { audit } = require("../utils/audit");
 
-const STUDIO_KEYS = STUDIOS.map((s) => s.k);
-const studioName = (key) => STUDIOS.find((s) => s.k === key)?.short || key;
+const studioName = (key) => studioShort(key);
 
 // How each kind of movement treats the quantity it is given.
 const KINDS = {
   receive: "in", // delivery outside a purchase order
+  return: "in", // customer return or cancelled online order put back on the shelf
   sale: "out", // sold over the counter
   usage: "out", // used on a client (back bar)
   damaged: "out",
@@ -35,6 +35,8 @@ const INTERNAL_KINDS = ["transfer_out", "transfer_in"];
 
 // Staff can record what leaves the shelf; managers handle everything else.
 const STAFF_KINDS = ["sale", "usage", "damaged", "expired"];
+
+const ITEM_CATEGORIES = ["Retail", "Back bar"];
 
 class StockError extends Error {
   constructor(status, message) {
@@ -54,6 +56,8 @@ function formatItem(row) {
     retail: Number(row.retail),
     par: row.par,
     supplier: row.supplier,
+    barcode: row.barcode || "",
+    archived: Boolean(row.archived_at),
     stock: row.stock || {},
   };
 }
@@ -61,9 +65,9 @@ function formatItem(row) {
 const stockIn = (item, studio) =>
   studio
     ? Number(item.stock[studio] || 0)
-    : STUDIO_KEYS.reduce((n, k) => n + Number(item.stock[k] || 0), 0);
+    : studioKeys().reduce((n, k) => n + Number(item.stock[k] || 0), 0);
 
-const parIn = (item, studio) => (studio ? item.par : item.par * STUDIO_KEYS.length);
+const parIn = (item, studio) => (studio ? item.par : item.par * studioKeys().length);
 
 function stateOf(item, studio) {
   const on = stockIn(item, studio);
@@ -82,6 +86,8 @@ function formatMove(m) {
     note: m.note || "",
     reference: m.reference || "",
     balanceAfter: m.balance_after,
+    unitPrice: m.unit_price === null || m.unit_price === undefined ? null : Number(m.unit_price),
+    channel: m.channel || "",
     movedOn: fromSqlDate(m.moved_on),
     createdAt: m.created_at,
     who: m.who,
@@ -95,7 +101,10 @@ async function getInventory(req, res, next) {
     const query = String(req.query.q || "").trim().toLowerCase();
 
     const [items, orders, moves] = await Promise.all([
-      pool.query(`SELECT * FROM inventory_items ORDER BY id ASC`),
+      pool.query(
+        `SELECT * FROM inventory_items WHERE ($1::boolean OR archived_at IS NULL) ORDER BY id ASC`,
+        [req.query.archived === "1"]
+      ),
       pool.query(
         `
         SELECT o.*, i.name AS item_name, i.supplier, i.cost
@@ -148,7 +157,7 @@ async function getInventory(req, res, next) {
           atRetail: onHand * item.retail,
           // Order back up to twice par (per studio), never less than par.
           suggested: Math.max(parIn(item, studio) * 2 - onHand - onOrderFor(item.id), item.par),
-          split: STUDIOS.filter((s) => !studio || s.k === studio).map((s) => ({
+          split: studios().filter((s) => !studio || s.k === studio).map((s) => ({
             key: s.k,
             qty: Number(item.stock[s.k] || 0),
             low: Number(item.stock[s.k] || 0) <= item.par,
@@ -228,7 +237,10 @@ async function getItemHistory(req, res, next) {
  * KINDS: "in" and "out" use its size, "signed" uses it as given, "absolute"
  * treats it as the counted figure. Returns the new balance and the delta.
  */
-async function applyMove(db, { itemId, studio, qty, kind, who, note = "", reference = "" }) {
+async function applyMove(
+  db,
+  { itemId, studio, qty, kind, who, note = "", reference = "", unitPrice = null, channel = "" }
+) {
   const locked = await db.query(`SELECT * FROM inventory_items WHERE id = $1 FOR UPDATE`, [itemId]);
 
   if (locked.rowCount === 0) throw new StockError(404, "Unknown item");
@@ -265,10 +277,23 @@ async function applyMove(db, { itemId, studio, qty, kind, who, note = "", refere
   if (delta !== 0 || mode === "absolute") {
     await db.query(
       `
-      INSERT INTO stock_moves (item_id, studio, qty, kind, who, note, reference, unit_cost, balance_after)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+      INSERT INTO stock_moves (item_id, studio, qty, kind, who, note, reference, unit_cost, balance_after,
+                               unit_price, channel)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
       `,
-      [itemId, studio, delta, kind, who, note, reference, item.cost, after]
+      [
+        itemId,
+        studio,
+        delta,
+        kind,
+        who,
+        note,
+        reference,
+        item.cost,
+        after,
+        unitPrice,
+        channel || (kind === "sale" ? "in_store" : ""),
+      ]
     );
   }
 
@@ -300,7 +325,7 @@ async function adjustStock(req, res, next) {
     const { studio, qty, kind = "count" } = req.body || {};
     const note = String(req.body?.note || "").trim().slice(0, 300);
 
-    if (!STUDIO_KEYS.includes(studio)) {
+    if (!isStudio(studio)) {
       return res.status(400).json({ error: "Unknown studio" });
     }
     if (!canAccessStudio(req, studio)) {
@@ -328,8 +353,34 @@ async function adjustStock(req, res, next) {
       return res.status(400).json({ error: "Give a reason for the adjustment" });
     }
 
+    // An in-store sale records what it sold for (the item's retail price
+    // unless staff enter a different one), for the sales reports.
+    let unitPrice = null;
+    if (kind === "sale") {
+      const given = req.body?.unitPrice;
+      if (given !== undefined && given !== null && given !== "") {
+        unitPrice = Number(given);
+        if (!Number.isFinite(unitPrice) || unitPrice < 0 || unitPrice > 100000) {
+          return res.status(400).json({ error: "Enter a valid sale price" });
+        }
+        unitPrice = Math.round(unitPrice * 100) / 100;
+      } else {
+        const item = await pool.query(`SELECT retail FROM inventory_items WHERE id = $1`, [req.params.id]);
+        unitPrice = item.rows[0] ? Number(item.rows[0].retail) : null;
+      }
+    }
+
     const result = await withTransaction((db) =>
-      applyMove(db, { itemId: req.params.id, studio, qty: amount, kind, who: actorOf(req), note })
+      applyMove(db, {
+        itemId: req.params.id,
+        studio,
+        qty: amount,
+        kind,
+        who: actorOf(req),
+        note,
+        unitPrice,
+        channel: kind === "sale" ? "in_store" : "",
+      })
     );
 
     await audit(req, {
@@ -353,7 +404,7 @@ async function transferStock(req, res, next) {
     const amount = Number(req.body?.qty);
     const note = String(req.body?.note || "").trim().slice(0, 300);
 
-    if (!STUDIO_KEYS.includes(from) || !STUDIO_KEYS.includes(to) || from === to) {
+    if (!isStudio(from) || !isStudio(to) || from === to) {
       return res.status(400).json({ error: "Choose two different studios" });
     }
     if (!Number.isInteger(amount) || amount <= 0 || amount > 10000) {
@@ -444,7 +495,7 @@ async function createOrder(req, res, next) {
     const amount = Number(req.body?.qty);
     const note = String(req.body?.note || "").trim().slice(0, 300);
 
-    if (!STUDIO_KEYS.includes(studio)) {
+    if (!isStudio(studio)) {
       return res.status(400).json({ error: "Unknown studio" });
     }
     if (!canAccessStudio(req, studio)) {
@@ -557,7 +608,133 @@ async function cancelOrder(req, res, next) {
   }
 }
 
+function cleanItem(body, { creating }) {
+  const name = String(body.name ?? "").trim();
+  const cat = String(body.cat ?? "Retail");
+  const out = {};
+  if (creating || body.name !== undefined) {
+    if (name.length < 2 || name.length > 120) throw new StockError(400, "Name must be 2 to 120 characters");
+    out.name = name;
+  }
+  if (creating || body.cat !== undefined) {
+    if (!ITEM_CATEGORIES.includes(cat)) throw new StockError(400, "Choose Retail or Back bar (salon use)");
+    out.cat = cat;
+  }
+  for (const [key, max] of [["sku", 40], ["unit", 60], ["supplier", 120], ["barcode", 60]]) {
+    if (creating || body[key] !== undefined) out[key] = String(body[key] ?? "").trim().slice(0, max);
+  }
+  for (const key of ["cost", "retail"]) {
+    if (creating || body[key] !== undefined) {
+      const n = Number(body[key] ?? 0);
+      if (!Number.isFinite(n) || n < 0 || n > 100000) throw new StockError(400, `Enter a valid ${key} price`);
+      out[key] = Math.round(n * 100) / 100;
+    }
+  }
+  if (creating || body.par !== undefined) {
+    const par = Number(body.par ?? 0);
+    if (!Number.isInteger(par) || par < 0 || par > 10000) {
+      throw new StockError(400, "Low-stock level must be a whole number");
+    }
+    out.par = par;
+  }
+  return out;
+}
+
+/** Next free stock id (i1, i2, ...), allocated under a lock. */
+async function nextItemId(db) {
+  await db.query(`LOCK TABLE inventory_items IN SHARE ROW EXCLUSIVE MODE`);
+  const result = await db.query(
+    `SELECT COALESCE(MAX(substring(id from 2)::int), 0) + 1 AS n FROM inventory_items WHERE id ~ '^i[0-9]+$'`
+  );
+  return `i${result.rows[0].n}`;
+}
+
+/**
+ * Creates a stock line. Opening counts per location are booked in as
+ * "receive" movements, so the movement history adds up from day one.
+ */
+async function createItemRecord(db, input, opening, who) {
+  const fields = cleanItem(input, { creating: true });
+  const id = await nextItemId(db);
+  await db.query(
+    `
+    INSERT INTO inventory_items (id, name, cat, sku, unit, cost, retail, par, supplier, barcode, stock)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, '{}')
+    `,
+    [
+      id,
+      fields.name,
+      fields.cat,
+      fields.sku || id.toUpperCase(),
+      fields.unit,
+      fields.cost,
+      fields.retail,
+      fields.par,
+      fields.supplier,
+      fields.barcode,
+    ]
+  );
+  for (const [studio, qty] of Object.entries(opening || {})) {
+    const n = Number(qty);
+    if (!isStudio(studio) || !Number.isInteger(n) || n <= 0) continue;
+    await applyMove(db, { itemId: id, studio, qty: n, kind: "receive", who, note: "Opening stock", reference: "OPENING" });
+  }
+  const row = await db.query(`SELECT * FROM inventory_items WHERE id = $1`, [id]);
+  return formatItem(row.rows[0]);
+}
+
+async function createItem(req, res, next) {
+  try {
+    const item = await withTransaction((db) =>
+      createItemRecord(db, req.body || {}, req.body?.opening, actorOf(req))
+    );
+    await audit(req, {
+      action: "stock.item_create",
+      entity: "inventory_item",
+      entityId: item.id,
+      details: { name: item.name },
+    });
+    res.status(201).json(item);
+  } catch (error) {
+    handle(res, next, error);
+  }
+}
+
+/** Edits a stock line's details, or archives / restores it. Owners only. */
+async function updateItem(req, res, next) {
+  try {
+    const fields = cleanItem(req.body || {}, { creating: false });
+    const archived = typeof req.body?.archived === "boolean" ? req.body.archived : null;
+    const keys = Object.keys(fields);
+    if (!keys.length && archived === null) return res.status(400).json({ error: "Nothing to change" });
+
+    const sets = keys.map((k, i) => `${k} = $${i + 2}`);
+    if (archived !== null) sets.push(`archived_at = ${archived ? "COALESCE(archived_at, NOW())" : "NULL"}`);
+
+    const updated = await pool.query(
+      `UPDATE inventory_items SET ${sets.join(", ")} WHERE id = $1 RETURNING *`,
+      [req.params.id, ...keys.map((k) => fields[k])]
+    );
+    if (updated.rowCount === 0) return res.status(404).json({ error: "Unknown item" });
+
+    await audit(req, {
+      action: "stock.item_update",
+      entity: "inventory_item",
+      entityId: req.params.id,
+      details: { ...fields, archived },
+    });
+    res.json(formatItem(updated.rows[0]));
+  } catch (error) {
+    handle(res, next, error);
+  }
+}
+
 module.exports = {
+  createItem,
+  updateItem,
+  createItemRecord,
+  StockError,
+  formatItem,
   getInventory,
   getItemHistory,
   adjustStock,

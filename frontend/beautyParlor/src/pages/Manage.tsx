@@ -10,29 +10,33 @@ import {
 } from "../api/bookingApi";
 import type { BookingDetail, Slot } from "../api/bookingApi";
 import {
+  PAYMENT_LABEL,
   STATUS_LABEL,
   dLabel,
   itemsLabel,
   money,
+  money2,
   nextDays,
   t12,
 } from "../lib/booking";
-import { BIZ } from "../data/salonData";
+import { useSection } from "../lib/siteContent";
 import QrPass from "../components/QrPass";
 
 function Manage() {
   const [params] = useSearchParams();
   const initialRef = (params.get("ref") || "").toUpperCase();
-  const depositResult = params.get("deposit");
+  const depositResult = params.get("deposit") || params.get("payment");
+  const global = useSection("global");
+  const BIZ = { phone: global.phone, tel: `tel:${global.phone.replace(/[^\d+]/g, "")}` };
 
   const [code, setCode] = useState(initialRef);
   const [found, setFound] = useState<BookingDetail | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState(
     depositResult === "success"
-      ? "Thank you — your deposit payment was received. It may take a moment to show below."
+      ? "Thank you — we are confirming your payment with Stripe. This usually takes a few seconds."
       : depositResult === "cancelled"
-        ? "The deposit payment was not completed. Your booking is still held; you can pay below or in studio."
+        ? "The payment was not completed, so nothing was charged. If your time is still held you can finish paying below."
         : ""
   );
   const [busy, setBusy] = useState(false);
@@ -49,13 +53,13 @@ function Manage() {
   const policy = found?.policy;
   const dateOptions = nextDays(14);
 
-  const lookup = useCallback(async (ref: string) => {
+  const lookup = useCallback(async (ref: string, check = false) => {
     if (!ref.trim()) return;
 
     setBusy(true);
 
     try {
-      const detail = await findBooking(ref);
+      const detail = await findBooking(ref, check);
       setFound(detail);
       setDate(detail.booking.date);
       setTime(detail.booking.time);
@@ -74,9 +78,30 @@ function Manage() {
   useEffect(() => {
     if (!initialRef) return;
     // Defer so the lookup's state updates happen outside the effect body.
-    const timer = window.setTimeout(() => lookup(initialRef), 0);
+    const timer = window.setTimeout(() => lookup(initialRef, depositResult === "success"), 0);
     return () => window.clearTimeout(timer);
-  }, [initialRef, lookup]);
+  }, [initialRef, lookup, depositResult]);
+
+  // Back from Stripe: the webhook can trail the redirect by a few seconds.
+  const waitingForPayment =
+    depositResult === "success" && found?.booking.paymentStatus === "unpaid" && found.booking.status !== "expired";
+  const [polls, setPolls] = useState(0);
+  useEffect(() => {
+    if (!waitingForPayment || polls >= 8) return;
+    const timer = window.setTimeout(() => {
+      setPolls((n) => n + 1);
+      lookup(initialRef, true);
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [waitingForPayment, polls, initialRef, lookup]);
+
+  // Back from a successful payment: say so once Stripe has confirmed it.
+  const paymentNotice =
+    depositResult === "success" && found && found.booking.paymentStatus !== "unpaid" && found.booking.status !== "cancelled"
+      ? found.booking.paymentStatus === "paid"
+        ? "Payment received — your appointment is confirmed and fully paid. A confirmation email is on its way."
+        : `Deposit received — your appointment is confirmed. ${money2(found.booking.balanceDue)} is paid at the studio.`
+      : "";
 
   // Which times are still free on the chosen day, for this therapist.
   const slotKey = booking && policy?.canReschedule && date ? `${booking.ref}|${date}` : "";
@@ -128,7 +153,9 @@ function Manage() {
       setFound({ ...found, booking: moved, policy: nextPolicy });
       setError("");
       setNotice(
-        `Moved to ${dLabel(moved.date)} at ${t12(moved.time)}. The studio will reconfirm, and a new confirmation is on its way.`
+        moved.status === "confirmed"
+          ? `Moved to ${dLabel(moved.date)} at ${t12(moved.time)}. A new confirmation is on its way.`
+          : `Moved to ${dLabel(moved.date)} at ${t12(moved.time)}. The studio will reconfirm, and a new confirmation is on its way.`
       );
     } catch (e) {
       setNotice("");
@@ -145,15 +172,19 @@ function Manage() {
     setConfirmCancel(false);
 
     try {
-      const { policy: nextPolicy, depositForfeited, ...cancelled } = await cancelBooking(
+      const { policy: nextPolicy, depositForfeited, refunded, refundPending, ...cancelled } = await cancelBooking(
         booking.ref
       );
       setFound({ ...found, booking: cancelled, policy: nextPolicy });
       setError("");
       setNotice(
-        depositForfeited
-          ? `Appointment cancelled. As this was within ${nextPolicy.cutoffHours} hours, the ${money(cancelled.deposit)} deposit is kept.`
-          : "Appointment cancelled. We hope to see you soon."
+        refunded > 0
+          ? `Appointment cancelled. ${money2(refunded)} is being refunded to your card; it usually appears within 5 to 10 business days.`
+          : refundPending
+            ? "Appointment cancelled. Your refund could not be sent automatically; the studio will process it and contact you."
+            : depositForfeited
+              ? `Appointment cancelled. As this was within ${nextPolicy.refundWindowHours} hours of your appointment, the amount paid online is kept, as set out in our cancellation policy.`
+              : "Appointment cancelled. We hope to see you soon."
       );
     } catch (e) {
       setError((e as Error).message);
@@ -184,6 +215,8 @@ function Manage() {
         : "";
 
   const live = booking?.status === "pending" || booking?.status === "confirmed";
+  const holding = booking?.status === "awaiting_payment";
+  const paidOnline = booking ? booking.amountPaid - booking.amountRefunded : 0;
 
   return (
     <main className="bbh-page bbh-mg">
@@ -249,7 +282,12 @@ function Manage() {
               <p>
                 {found?.therapist?.name} at {found?.studio?.short} · {booking.name} ·{" "}
                 {booking.dur} min · {money(booking.price)}
-                {booking.paid ? ` · ${money(booking.deposit)} deposit paid` : ""}
+              </p>
+              <p className="bbh-meta" style={{ marginTop: 6 }}>
+                {PAYMENT_LABEL[booking.paymentStatus]}
+                {booking.amountPaid > 0 ? ` · paid ${money2(booking.amountPaid)}` : ""}
+                {booking.amountRefunded > 0 ? ` · refunded ${money2(booking.amountRefunded)}` : ""}
+                {live && booking.balanceDue > 0 ? ` · ${money2(booking.balanceDue)} to pay at the studio` : ""}
               </p>
             </div>
 
@@ -259,13 +297,46 @@ function Manage() {
             </div>
           </div>
 
+          {holding && (
+            <div className="bbh-mg-move">
+              <div className="bbh-mg-cancel">
+                <p>
+                  {policy.canResumePayment
+                    ? `We are holding this time for you until ${new Date(booking.holdExpiresAt || "").toLocaleTimeString("en-AU", { hour: "numeric", minute: "2-digit" })}. Complete your ${money2(booking.onlineAmount)} payment to confirm it.`
+                    : waitingForPayment
+                      ? "Confirming your payment…"
+                      : "This reservation was not paid in time. Please book again."}
+                </p>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  {policy.canResumePayment && (
+                    <button onClick={payDeposit} disabled={busy}>
+                      Complete payment
+                    </button>
+                  )}
+                  {policy.canCancel && (
+                    <button onClick={cancel} disabled={busy}>
+                      Release this time
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {booking.status === "expired" && (
+            <p className="bbh-bk-hint" style={{ marginTop: 14 }}>
+              This reservation was released because the payment was not completed in time.{" "}
+              <Link to="/book">Book again</Link>.
+            </p>
+          )}
+
           {live && (
             <>
               <div className="bbh-mg-move">
                 {policy.canPayDeposit && (
                   <div className="bbh-mg-cancel" style={{ marginBottom: 18 }}>
                     <p>
-                      Secure your booking with a {money(booking.deposit)} deposit,
+                      Secure your booking with a {money2(booking.deposit)} deposit,
                       paid on Stripe's checkout page. It comes off your bill.
                     </p>
                     <button onClick={payDeposit} disabled={busy}>
@@ -337,10 +408,12 @@ function Manage() {
                   <div className="bbh-mg-cancel">
                     <p>
                       {policy.depositAtRisk
-                        ? `You are within ${policy.cutoffHours} hours of your appointment, so cancelling now forfeits the ${money(booking.deposit)} deposit.`
-                        : booking.paid
-                          ? `Cancelling more than ${policy.cutoffHours} hours ahead: the ${money(booking.deposit)} deposit is refunded by the studio.`
-                          : "No deposit has been paid, so there is no charge to cancel."}
+                        ? `You are within ${policy.refundWindowHours} hours of your appointment, so under our cancellation policy ${
+                            policy.lateCancelRefund === "keep_deposit" ? "the deposit is kept" : "the amount paid online is not refunded"
+                          }.`
+                        : paidOnline > 0
+                          ? `Cancelling now refunds the ${money2(paidOnline)} you paid online to your card automatically.`
+                          : "Nothing has been paid online, so there is no charge to cancel."}
                     </p>
 
                     {confirmCancel ? (
@@ -367,9 +440,9 @@ function Manage() {
             </>
           )}
 
-          {notice && (
+          {(paymentNotice || notice) && (
             <p className="bbh-mg-notice" role="status">
-              {notice}
+              {notice && !notice.startsWith("Thank you — we are confirming") ? notice : paymentNotice || notice}
             </p>
           )}
         </div>

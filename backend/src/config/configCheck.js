@@ -56,6 +56,14 @@ function checkConfig({ isProduction }) {
     problems.push("STRIPE_WEBHOOK_SECRET is required when Stripe is enabled.");
   }
 
+  const { storageConfigProblem } = require("../services/mediaStorage");
+  const storageProblem = storageConfigProblem();
+  if (storageProblem) problems.push(storageProblem);
+
+  if (isProduction && process.env.EMAIL_ENABLED !== "true") {
+    warnings.push("EMAIL_ENABLED is not true: customers will not receive booking or order emails.");
+  }
+
   const origins = process.env.FRONTEND_URL || "";
   if (isProduction && /localhost|127\.0\.0\.1/.test(origins)) {
     warnings.push("FRONTEND_URL still points at localhost.");

@@ -8,46 +8,78 @@ interface AdminSidebarProps {
 
 type Area = keyof typeof CAN;
 
-// The studio side: bookings, chairs and stock.
-const studioLinks: { label: string; path: string; icon: string; area: Area }[] = [
-  { label: "Day view", path: "/admin/diary", icon: "fa-solid fa-calendar-day", area: "diary" },
-  { label: "Requests", path: "/admin/requests", icon: "fa-solid fa-inbox", area: "requests" },
-  { label: "Clients", path: "/admin/clients", icon: "fa-solid fa-user", area: "clients" },
-  { label: "Roster", path: "/admin/roster", icon: "fa-solid fa-user-clock", area: "roster" },
-  { label: "Treatments", path: "/admin/treatments", icon: "fa-solid fa-list", area: "treatments" },
-  { label: "Inventory", path: "/admin/inventory", icon: "fa-solid fa-boxes-stacked", area: "inventory" },
-  { label: "Closures", path: "/admin/closures", icon: "fa-solid fa-ban", area: "closures" },
-  { label: "Reports", path: "/admin/reports", icon: "fa-solid fa-chart-pie", area: "reports" },
-];
+interface NavItem {
+  label: string;
+  path: string;
+  icon: string;
+  area: Area;
+}
 
-// The shop side and account administration.
-const adminLinks: { label: string; path: string; icon: string; area: Area }[] = [
-  { label: "Shop orders", path: "/admin/orders", icon: "fa-solid fa-box", area: "orders" },
-  { label: "Shop catalogue", path: "/admin/products", icon: "fa-solid fa-bag-shopping", area: "products" },
-  { label: "Shop settings", path: "/admin/shop-settings", icon: "fa-solid fa-sliders", area: "shopSettings" },
-  { label: "Team access", path: "/admin/team", icon: "fa-solid fa-user-shield", area: "team" },
+// Grouped the way the business works. Each link only shows for roles that
+// may use it; the server enforces the same rules on every request.
+const GROUPS: { label: string; links: NavItem[] }[] = [
+  {
+    label: "",
+    links: [{ label: "Dashboard", path: "/admin", icon: "fa-solid fa-gauge", area: "dashboard" }],
+  },
+  {
+    label: "Bookings",
+    links: [
+      { label: "Bookings", path: "/admin/bookings", icon: "fa-solid fa-receipt", area: "bookings" },
+      { label: "Appointment calendar", path: "/admin/diary", icon: "fa-solid fa-calendar-day", area: "diary" },
+      { label: "Requests to confirm", path: "/admin/requests", icon: "fa-solid fa-inbox", area: "requests" },
+      { label: "Salon closures", path: "/admin/closures", icon: "fa-solid fa-ban", area: "closures" },
+    ],
+  },
+  {
+    label: "Shop",
+    links: [
+      { label: "Orders", path: "/admin/orders", icon: "fa-solid fa-box", area: "orders" },
+      { label: "Products", path: "/admin/products", icon: "fa-solid fa-bag-shopping", area: "products" },
+      { label: "Product categories", path: "/admin/product-categories", icon: "fa-solid fa-tags", area: "productCategories" },
+      { label: "Inventory", path: "/admin/inventory", icon: "fa-solid fa-boxes-stacked", area: "inventory" },
+    ],
+  },
+  {
+    label: "Services",
+    links: [
+      { label: "Services", path: "/admin/treatments", icon: "fa-solid fa-spa", area: "treatments" },
+      { label: "Service categories", path: "/admin/service-categories", icon: "fa-solid fa-layer-group", area: "serviceCategories" },
+    ],
+  },
+  {
+    label: "People",
+    links: [
+      { label: "Customers", path: "/admin/clients", icon: "fa-solid fa-user", area: "clients" },
+      { label: "Staff management", path: "/admin/staff", icon: "fa-solid fa-user-tie", area: "staffManage" },
+      { label: "Staff roster", path: "/admin/roster", icon: "fa-solid fa-user-clock", area: "roster" },
+    ],
+  },
+  {
+    label: "Website",
+    links: [
+      { label: "Website management", path: "/admin/website", icon: "fa-solid fa-pen-ruler", area: "website" },
+      { label: "Media library", path: "/admin/media", icon: "fa-solid fa-photo-film", area: "media" },
+      { label: "Offers & discounts", path: "/admin/offers", icon: "fa-solid fa-percent", area: "offers" },
+      { label: "Reviews", path: "/admin/reviews", icon: "fa-solid fa-star", area: "reviews" },
+    ],
+  },
+  {
+    label: "Business",
+    links: [
+      { label: "Reports", path: "/admin/reports", icon: "fa-solid fa-chart-pie", area: "reports" },
+      { label: "Business settings", path: "/admin/settings", icon: "fa-solid fa-sliders", area: "settings" },
+      { label: "User management", path: "/admin/users", icon: "fa-solid fa-user-shield", area: "team" },
+      { label: "Backup & export", path: "/admin/backup", icon: "fa-solid fa-cloud-arrow-down", area: "backup" },
+      { label: "My account", path: "/admin/account", icon: "fa-solid fa-key", area: "account" },
+    ],
+  },
 ];
 
 const ROLE_LABEL = { owner: "Owner", manager: "Manager", staff: "Staff" };
 
 function AdminSidebar({ sidebarOpen, closeSidebar }: AdminSidebarProps) {
   const session = getAdminSession();
-  const visibleStudio = studioLinks.filter((l) => can(session, l.area));
-  const visibleAdmin = adminLinks.filter((l) => can(session, l.area));
-
-  const renderLink = (link: (typeof studioLinks)[number]) => (
-    <NavLink
-      key={link.path}
-      to={link.path}
-      onClick={closeSidebar}
-      className={({ isActive }) =>
-        isActive ? "admin-side-link active" : "admin-side-link"
-      }
-    >
-      <i className={link.icon} aria-hidden="true"></i>
-      <span>{link.label}</span>
-    </NavLink>
-  );
 
   return (
     <aside className={`admin-sidebar ${sidebarOpen ? "open" : ""}`}>
@@ -60,22 +92,34 @@ function AdminSidebar({ sidebarOpen, closeSidebar }: AdminSidebarProps) {
         </p>
       </div>
 
-      <nav className="admin-sidebar-nav" aria-label="Console">
-        <div className="admin-sidebar-label">Studio</div>
-        {visibleStudio.map(renderLink)}
-
-        {visibleAdmin.length > 0 && (
-          <>
-            <div className="admin-sidebar-label">Business</div>
-            {visibleAdmin.map(renderLink)}
-          </>
-        )}
+      <nav className="admin-sidebar-nav" aria-label="Admin dashboard">
+        {GROUPS.map((group) => {
+          const links = group.links.filter((l) => can(session, l.area));
+          if (!links.length) return null;
+          return (
+            <div key={group.label || "home"}>
+              {group.label && <div className="admin-sidebar-label">{group.label}</div>}
+              {links.map((link) => (
+                <NavLink
+                  key={link.path}
+                  to={link.path}
+                  end={link.path === "/admin"}
+                  onClick={closeSidebar}
+                  className={({ isActive }) => (isActive ? "admin-side-link active" : "admin-side-link")}
+                >
+                  <i className={link.icon} aria-hidden="true"></i>
+                  <span>{link.label}</span>
+                </NavLink>
+              ))}
+            </div>
+          );
+        })}
       </nav>
 
       <div className="admin-sidebar-bottom">
-        <Link to="/" className="admin-back-site">
-          <i className="fa-solid fa-arrow-left" aria-hidden="true"></i>
-          Back to Website
+        <Link to="/" className="admin-back-site" target="_blank" rel="noopener">
+          <i className="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i>
+          View website
         </Link>
       </div>
     </aside>

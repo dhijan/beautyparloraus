@@ -1,27 +1,47 @@
 import { apiRequest } from "./http";
-import type { ShopProduct } from "../types/shop";
+import type { ProductDetail, ShopCategoryRecord, ShopProduct } from "../types/shop";
 
-export async function getShopProducts(): Promise<ShopProduct[]> {
-  const data = await apiRequest<ShopProduct[]>("/products", {}, {
+export function getShopProducts(params: { featured?: boolean } = {}): Promise<ShopProduct[]> {
+  return apiRequest<ShopProduct[]>(`/products${params.featured ? "?featured=1" : ""}`, {}, {
     fallbackError: "Could not load products",
   });
+}
 
-  return data.map((product) => ({
-    ...product,
-    price: product.price === null ? null : Number(product.price),
-  }));
+export function getShopProduct(id: number | string) {
+  return apiRequest<ProductDetail>(`/products/${encodeURIComponent(String(id))}`, {}, {
+    fallbackError: "Could not load this product",
+  });
+}
+
+export function getCategories(kind: "product" | "service" = "product") {
+  return apiRequest<ShopCategoryRecord[]>(`/categories?kind=${kind}`);
+}
+
+export interface PickupStudio {
+  k: string;
+  name: string;
+  short: string;
+  address: string;
 }
 
 export interface CheckoutConfig {
   enabled: boolean;
   currency: string;
   deliveryEnabled: boolean;
-  /** Flat delivery fee in AUD, or null when only studio pick-up is offered. */
+  /** Standard delivery fee in AUD, or null when only studio pick-up is offered. */
   deliveryFee: number | null;
-  /** Goods value at which delivery becomes free, or null. */
+  /** Goods value at which standard delivery becomes free, or null. */
   freeDeliveryOver: number | null;
+  standardEta: string;
+  expressEnabled: boolean;
+  expressFee: number | null;
+  expressEta: string;
+  shippingRegions: string[];
+  pickupEnabled: boolean;
+  pickupEta: string;
   gstRegistered: boolean;
-  pickupStudios: { k: string; name: string; short: string }[];
+  pickupStudios: PickupStudio[];
+  states: string[];
   maxQty: number;
 }
 
@@ -32,18 +52,22 @@ export function getCheckoutConfig() {
 export interface CartRequest {
   items: { id: number; qty: number }[];
   fulfilment: "pickup" | "delivery";
+  shippingMethod?: "standard" | "express";
   pickupStudio?: string;
   discountCode?: string;
+  address?: { state?: string };
 }
 
 /** The server's prices for a cart: every figure the customer will pay. */
 export interface CheckoutQuote {
-  items: { id: number; name: string; qty: number; unitPrice: number; lineTotal: number }[];
+  items: { id: number; name: string; qty: number; unitPrice: number; regularPrice: number; lineTotal: number }[];
   subtotal: number;
   discount: number;
   discountCode: string | null;
   discountLabel: string | null;
   delivery: number;
+  shippingMethod: "standard" | "express" | "pickup";
+  eta: string;
   freeDelivery: boolean;
   total: number;
   gstIncluded: number;
@@ -58,12 +82,31 @@ export function getQuote(body: CartRequest) {
   });
 }
 
+export interface CheckoutCustomer {
+  firstName: string;
+  lastName: string;
+  email: string;
+  phone: string;
+}
+
+export interface DeliveryAddress {
+  street: string;
+  unit: string;
+  suburb: string;
+  state: string;
+  postcode: string;
+  country: string;
+  instructions: string;
+}
+
 /**
- * Sends only product ids, quantities and choices. The server prices
- * everything and returns the Stripe-hosted checkout page to redirect to.
- * `checkoutKey` lets a repeated click reuse the same checkout.
+ * Sends product ids, quantities, choices and the customer's details. The
+ * server prices everything, holds the stock and returns the Stripe-hosted
+ * checkout page to redirect to. `checkoutKey` lets a repeated click reuse it.
  */
-export function startCheckout(body: CartRequest & { checkoutKey: string }) {
+export function startCheckout(
+  body: CartRequest & { checkoutKey: string; customer: CheckoutCustomer; address?: DeliveryAddress }
+) {
   return apiRequest<{ url: string; orderNumber: string; reused?: boolean }>("/checkout", {
     method: "POST",
     body: JSON.stringify(body),
@@ -84,7 +127,10 @@ export interface CheckoutStatus {
   paymentStatus: string;
   paid: boolean;
   fulfilment: "pickup" | "delivery";
+  shippingMethod: string;
+  eta: string;
   pickupStudio: string | null;
+  email: string;
   items: { name: string; qty: number; price: number }[];
   subtotal: number;
   discount: number;

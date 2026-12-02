@@ -1,3 +1,13 @@
+# Brow Beauty Hub: database, API and website.
+#
+#   Office computer:   SETUP.bat once, then START.bat / STOP.bat
+#   Live server:       see DEPLOYMENT.md (adds HTTPS with docker-compose.prod.yml)
+#
+# Only the website port is published. The database and the API are reachable
+# only inside this Docker network.
+
+name: browbeautyhub
+
 services:
   db:
     image: postgres:16-alpine
@@ -5,22 +15,18 @@ services:
     environment:
       POSTGRES_DB: ${DB_NAME:-beauty_parlour_db}
       POSTGRES_USER: ${DB_USER:-beauty_user}
-      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env (run SETUP.bat)}
       TZ: Australia/Sydney
       PGTZ: Australia/Sydney
-    # No init scripts are mounted: the backend creates and migrates the schema
-    # on every start (backend/src/db/migrate.js). That works for a brand-new
-    # volume and for an existing one, which initdb scripts never re-run on.
+    # No init scripts: the backend creates and migrates the schema itself on
+    # every start (backend/src/db/migrate.js), for new and existing volumes.
     volumes:
-      - beauty_postgres_data:/var/lib/postgresql/data
+      - postgres_data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       timeout: 5s
-      retries: 12
-    # Bound to this machine only. Remove the mapping entirely in production.
-    ports:
-      - "127.0.0.1:5432:5432"
+      retries: 20
 
   backend:
     build:
@@ -34,13 +40,15 @@ services:
       DB_PORT: 5432
       DB_NAME: ${DB_NAME:-beauty_parlour_db}
       DB_USER: ${DB_USER:-beauty_user}
-      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env (run SETUP.bat)}
       FRONTEND_URL: ${FRONTEND_URL:-http://localhost:8080}
       PUBLIC_SITE_URL: ${PUBLIC_SITE_URL:-}
+      PUBLIC_API_URL: ${PUBLIC_API_URL:-}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
-      ADMIN_JWT_SECRET: ${ADMIN_JWT_SECRET:?Set ADMIN_JWT_SECRET in .env}
+      ADMIN_JWT_SECRET: ${ADMIN_JWT_SECRET:?Set ADMIN_JWT_SECRET in .env (run SETUP.bat)}
       ADMIN_TOKEN_EXPIRES_IN: ${ADMIN_TOKEN_EXPIRES_IN:-12h}
+      INVOICE_SECRET: ${INVOICE_SECRET:-}
       AUTO_MIGRATE: ${AUTO_MIGRATE:-true}
       AUTO_SEED: ${AUTO_SEED:-true}
       SEED_SALON_DATA: ${SEED_SALON_DATA:-true}
@@ -50,11 +58,23 @@ services:
       RESEND_API_KEY: ${RESEND_API_KEY:-}
       EMAIL_FROM: ${EMAIL_FROM:-Brow Beauty Hub <onboarding@resend.dev>}
       EMAIL_REPLY_TO: ${EMAIL_REPLY_TO:-}
-      CONTACT_RECEIVER_EMAIL: ${CONTACT_RECEIVER_EMAIL:-}
+      EMAIL_BUSINESS_NAME: ${EMAIL_BUSINESS_NAME:-Brow Beauty Hub}
       STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
       STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
       STRIPE_PAYMENT_METHOD_CONFIGURATION: ${STRIPE_PAYMENT_METHOD_CONFIGURATION:-}
-      PUBLIC_API_URL: ${PUBLIC_API_URL:-}
+      MEDIA_STORAGE: ${MEDIA_STORAGE:-local}
+      MEDIA_DIR: /app/media
+      S3_BUCKET: ${S3_BUCKET:-}
+      S3_REGION: ${S3_REGION:-auto}
+      S3_ENDPOINT: ${S3_ENDPOINT:-}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+      S3_PUBLIC_URL: ${S3_PUBLIC_URL:-}
+      S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-false}
+      TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-1}
+    volumes:
+      # Uploaded pictures and videos survive restarts, rebuilds and updates.
+      - media_data:/app/media
     depends_on:
       db:
         condition: service_healthy
@@ -62,9 +82,8 @@ services:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:5000/api/health"]
       interval: 10s
       timeout: 5s
-      retries: 6
-    ports:
-      - "127.0.0.1:5000:5000"
+      retries: 12
+      start_period: 20s
 
   frontend:
     build:
@@ -75,8 +94,17 @@ services:
     depends_on:
       backend:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
     ports:
-      - "8080:80"
+      # On the office computer: http://localhost:8080 (change WEBSITE_PORT in
+      # .env if another program uses 8080). On a server, 127.0.0.1 keeps it
+      # behind the HTTPS proxy (docker-compose.prod.yml).
+      - "${WEBSITE_BIND:-127.0.0.1}:${WEBSITE_PORT:-8080}:80"
 
 volumes:
-  beauty_postgres_data:
+  postgres_data:
+  media_data:

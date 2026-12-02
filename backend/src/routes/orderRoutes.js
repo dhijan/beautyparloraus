@@ -11,6 +11,8 @@ const {
   updateOrderStatus,
   refundOrder,
   notifyOrderStatus,
+  updateOrderNotes,
+  restockOrder,
 } = require("../controllers/orderController");
 const {
   readSettings,
@@ -53,6 +55,8 @@ const owners = [adminAuth, requireRole("owner")];
 router.get("/orders/admin", ...shopManagers, getAdminOrders);
 router.patch("/orders/admin/:id/status", ...shopManagers, updateOrderStatus);
 router.post("/orders/admin/:id/notify", ...shopManagers, notifyOrderStatus);
+router.patch("/orders/admin/:id/notes", ...shopManagers, updateOrderNotes);
+router.post("/orders/admin/:id/restock", ...shopManagers, restockOrder);
 router.post("/orders/admin/:id/refund", ...owners, refundOrder);
 
 router.get("/shop/admin/settings", ...owners, readSettings);

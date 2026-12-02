@@ -1,33 +1,30 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
-import { getOrders, notifyOrder, refundOrder, setOrderStatus } from "../api/adminShopApi";
+import { getOrders, notifyOrder, refundOrder, restockOrder, saveOrderNotes, setOrderStatus } from "../api/adminShopApi";
 import { getAdminSession } from "../api/adminAuthApi";
 import type { AdminOrder } from "../types/adminOrder";
-import { dLabel, money } from "../lib/booking";
+import { aud, fmtDateTime, useAction } from "../lib/adminUi";
 
-// Statuses staff can set on a paid order.
-// Fulfilment statuses staff set. Payment states come from Stripe.
-const STATUSES = ["confirmed", "processing", "ready", "completed", "cancelled"];
-
-const STATUS_LABEL: Record<string, string> = {
-  awaiting_payment: "awaiting payment",
-  expired: "checkout abandoned",
-  payment_review: "check payment",
-  confirmed: "paid · new",
-  processing: "processing",
-  ready: "ready to collect",
-  completed: "completed",
-  cancelled: "cancelled",
-  refunded: "refunded",
-  payment_failed: "payment failed",
-  pending: "pending",
+const ORDER_STATUS_LABEL: Record<string, string> = {
+  awaiting_payment: "Awaiting payment",
+  payment_received: "Payment received",
+  payment_review: "Check payment",
+  processing: "Processing",
+  packed: "Packed",
+  shipped: "Shipped",
+  delivered: "Delivered",
+  ready_for_pickup: "Ready for pick-up",
+  collected: "Collected",
+  cancelled: "Cancelled",
+  refunded: "Refunded",
+  expired: "Checkout abandoned",
+  payment_failed: "Payment failed",
+  partially_refunded: "Partly refunded",
 };
 
-// Which states still need someone to act — drives the "needs action" filter
-// and the top counter.
-const OPEN = ["pending", "confirmed", "processing", "ready", "payment_review"];
-
-// Checkouts that never completed. Shown separately and never counted as sales.
+const DELIVERY_FLOW = ["payment_received", "processing", "packed", "shipped", "delivered"];
+const PICKUP_FLOW = ["payment_received", "processing", "packed", "ready_for_pickup", "collected"];
+const OPEN = ["payment_received", "processing", "packed", "ready_for_pickup", "shipped", "payment_review"];
 const UNPAID = ["awaiting_payment", "expired", "payment_failed"];
 
 const PAYMENT_LABEL: Record<string, string> = {
@@ -38,44 +35,324 @@ const PAYMENT_LABEL: Record<string, string> = {
   refunded: "Refunded",
 };
 
-const PAYMENT_TONE: Record<string, string> = {
-  unpaid: "pending",
-  paid: "confirmed",
-  failed: "cancelled",
-  partially_refunded: "pending",
+const TONE: Record<string, string> = {
+  payment_received: "pending",
+  processing: "pending",
+  packed: "pending",
+  shipped: "confirmed",
+  delivered: "confirmed",
+  ready_for_pickup: "confirmed",
+  collected: "confirmed",
+  cancelled: "cancelled",
   refunded: "cancelled",
+  payment_review: "cancelled",
 };
+
+const TABS = [
+  ["open", "To do"],
+  ["all", "All paid"],
+  ["shipped", "Shipped"],
+  ["delivered", "Delivered"],
+  ["collected", "Collected"],
+  ["cancelled", "Cancelled"],
+  ["unpaid", "Unpaid checkouts"],
+] as const;
+
+function OrderPanel({ order, onChange }: { order: AdminOrder; onChange: (o: AdminOrder) => void }) {
+  const isOwner = getAdminSession()?.role === "owner";
+  const flow = order.fulfilment === "pickup" ? PICKUP_FLOW : DELIVERY_FLOW;
+  const [status, setStatus] = useState(order.status);
+  const [tracking, setTracking] = useState({ courier: order.courier, trackingNumber: order.trackingNumber, trackingUrl: order.trackingUrl });
+  const [note, setNote] = useState("");
+  const [notify, setNotify] = useState(true);
+  const [restock, setRestock] = useState(true);
+  const [notes, setNotes] = useState(order.adminNotes);
+  const [refundAmount, setRefundAmount] = useState("");
+  const [refundRestock, setRefundRestock] = useState(false);
+  const { busy, run, Messages } = useAction();
+
+  const paid = ["paid", "partially_refunded"].includes(order.paymentStatus);
+  const locked = UNPAID.includes(order.status) || order.status === "refunded";
+  const remaining = Math.round((order.total - order.amountRefunded) * 100) / 100;
+  const a = order.deliveryAddress;
+
+  return (
+    <div className="console-booking">
+      <div className="studio-card-head">
+        <div>
+          <span className="studio-ref">{order.orderNumber}</span>
+          <h3 style={{ margin: "6px 0 0" }}>
+            {order.customer.firstName} {order.customer.lastName}
+          </h3>
+          <div className="studio-muted">
+            {order.customer.email} · {order.customer.phone}
+          </div>
+          <div className="studio-muted">Placed {fmtDateTime(order.createdAt)}</div>
+        </div>
+        <div style={{ display: "flex", flexDirection: "column", gap: 6, alignItems: "flex-end" }}>
+          <span className={`studio-badge ${TONE[order.status] || ""}`}>{ORDER_STATUS_LABEL[order.status] || order.status}</span>
+          <span className={`console-pay ${order.paymentStatus === "paid" ? "paid" : order.paymentStatus}`}>{PAYMENT_LABEL[order.paymentStatus] || order.paymentStatus}</span>
+        </div>
+      </div>
+
+      <Messages />
+
+      <div className="console-subgroup">
+        <span className="studio-eyebrow">
+          {order.fulfilment === "pickup" ? "Studio pick-up" : order.shippingMethod === "express" ? "Express delivery" : "Standard delivery"}
+        </span>
+        {a ? (
+          <p style={{ margin: "6px 0 0", lineHeight: 1.55 }}>
+            {a.unit ? `${a.unit}/` : ""}
+            {a.street}
+            <br />
+            {a.suburb} {a.state} {a.postcode}
+            <br />
+            {a.country}
+            {a.instructions && (
+              <>
+                <br />
+                <em>“{a.instructions}”</em>
+              </>
+            )}
+          </p>
+        ) : (
+          <p style={{ margin: "6px 0 0" }}>Collect from {order.pickupStudioName}</p>
+        )}
+        {order.shippingEta && <p className="studio-muted">Promised: {order.shippingEta}</p>}
+      </div>
+
+      <table className="console-table full">
+        <tbody>
+          {order.items.map((i, idx) => (
+            <tr key={idx}>
+              <td>
+                {i.qty} × {i.name}
+              </td>
+              <td className="num">{aud(i.qty * i.price)}</td>
+            </tr>
+          ))}
+          {order.discountAmount > 0 && (
+            <tr>
+              <td>Discount {order.discountCode}</td>
+              <td className="num">−{aud(order.discountAmount)}</td>
+            </tr>
+          )}
+          <tr>
+            <td>{order.fulfilment === "pickup" ? "Pick-up" : "Delivery"}</td>
+            <td className="num">{order.deliveryFee ? aud(order.deliveryFee) : "Free"}</td>
+          </tr>
+          <tr>
+            <td>
+              <strong>Total</strong>
+            </td>
+            <td className="num">
+              <strong>{aud(order.total)}</strong>
+            </td>
+          </tr>
+          {order.amountRefunded > 0 && (
+            <tr>
+              <td>Refunded</td>
+              <td className="num">−{aud(order.amountRefunded)}</td>
+            </tr>
+          )}
+        </tbody>
+      </table>
+
+      {order.stockShortfall && (
+        <p className="studio-error">
+          Short on the shelf when paid: {order.stockShortfall.map((s) => `${s.missing} × ${s.item}`).join(", ")}. Check stock before packing.
+        </p>
+      )}
+      {order.invoiceUrl && (
+        <p>
+          <a href={order.invoiceUrl} target="_blank" rel="noopener noreferrer">
+            Open {order.gstRegistered ? "tax invoice" : "receipt"}
+          </a>
+        </p>
+      )}
+
+      {!locked && (
+        <div className="console-subgroup">
+          <span className="studio-eyebrow">Update status</span>
+          <div className="console-steps">
+            {flow.map((s) => (
+              <button key={s} type="button" className={status === s ? "on" : ""} onClick={() => setStatus(s)}>
+                {ORDER_STATUS_LABEL[s]}
+              </button>
+            ))}
+            <button type="button" className={status === "cancelled" ? "on danger" : "danger"} onClick={() => setStatus("cancelled")}>
+              Cancelled
+            </button>
+          </div>
+          {(status === "shipped" || order.trackingNumber) && order.fulfilment === "delivery" && (
+            <div className="studio-field-grid">
+              <label className="studio-field">
+                <span>Courier</span>
+                <input list="couriers" value={tracking.courier} onChange={(e) => setTracking({ ...tracking, courier: e.target.value })} />
+                <datalist id="couriers">
+                  <option value="Australia Post" />
+                  <option value="StarTrack" />
+                  <option value="Sendle" />
+                  <option value="Aramex" />
+                  <option value="CouriersPlease" />
+                  <option value="DHL" />
+                </datalist>
+              </label>
+              <label className="studio-field">
+                <span>Tracking number</span>
+                <input value={tracking.trackingNumber} onChange={(e) => setTracking({ ...tracking, trackingNumber: e.target.value })} />
+              </label>
+              <label className="studio-field">
+                <span>Tracking link (optional)</span>
+                <input value={tracking.trackingUrl} onChange={(e) => setTracking({ ...tracking, trackingUrl: e.target.value })} placeholder="https://…" />
+              </label>
+            </div>
+          )}
+          <label className="studio-field" style={{ marginTop: 8 }}>
+            <span>Note for the history (optional)</span>
+            <input value={note} onChange={(e) => setNote(e.target.value)} />
+          </label>
+          <label className="console-toggle">
+            <input type="checkbox" checked={notify} onChange={(e) => setNotify(e.target.checked)} />
+            <span>Email the customer about this change</span>
+          </label>
+          {status === "cancelled" && order.stockDeductedAt && !order.stockRestoredAt && (
+            <label className="console-toggle">
+              <input type="checkbox" checked={restock} onChange={(e) => setRestock(e.target.checked)} />
+              <span>Put the items back in stock</span>
+            </label>
+          )}
+          {status === "cancelled" && paid && <p className="studio-muted">Cancelling does not refund. Use Refund below if the customer paid.</p>}
+          <button
+            className="studio-btn"
+            style={{ marginTop: 10 }}
+            disabled={busy || (status === order.status && tracking.trackingNumber === order.trackingNumber && tracking.courier === order.courier && tracking.trackingUrl === order.trackingUrl)}
+            onClick={() =>
+              (status !== "cancelled" || window.confirm("Cancel this order?")) &&
+              run(async () => {
+                const r = await setOrderStatus(order.id, { status, ...tracking, note, notify, restock: status === "cancelled" && restock });
+                onChange(r.order);
+                setNote("");
+                return r;
+              }, notify ? "Order updated. The customer has been emailed (if email is switched on)." : "Order updated.")
+            }
+          >
+            Save status
+          </button>
+        </div>
+      )}
+
+      {isOwner && paid && order.stripePaymentIntent && (
+        <div className="console-subgroup">
+          <span className="studio-eyebrow">Refund</span>
+          <p className="studio-muted">Up to {aud(remaining)} back to the customer's card. Leave empty for the full amount.</p>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <input className="console-input-sm" type="number" min="0" step="0.01" value={refundAmount} onChange={(e) => setRefundAmount(e.target.value)} placeholder={String(remaining)} aria-label="Refund amount" />
+            <label className="console-toggle">
+              <input type="checkbox" checked={refundRestock} onChange={(e) => setRefundRestock(e.target.checked)} />
+              <span>Items came back: return them to stock</span>
+            </label>
+            <button
+              className="studio-btn danger"
+              disabled={busy}
+              onClick={() =>
+                window.confirm(`Refund ${aud(refundAmount ? Number(refundAmount) : remaining)}?`) &&
+                run(async () => {
+                  const r = await refundOrder(order.id, refundAmount ? Number(refundAmount) : undefined, refundRestock);
+                  onChange(r.order);
+                  setRefundAmount("");
+                }, "Refund sent through Stripe. The customer is emailed.")
+              }
+            >
+              Refund
+            </button>
+          </div>
+        </div>
+      )}
+
+      {["cancelled", "refunded"].includes(order.status) && order.stockDeductedAt && !order.stockRestoredAt && (
+        <button
+          className="studio-btn ghost"
+          disabled={busy}
+          onClick={() =>
+            run(async () => {
+              const r = await restockOrder(order.id);
+              onChange(r.order);
+            }, "Items returned to stock.")
+          }
+        >
+          Return items to stock
+        </button>
+      )}
+      {order.stockRestoredAt && <p className="studio-muted">Items were returned to stock {fmtDateTime(order.stockRestoredAt)}.</p>}
+
+      <div className="console-subgroup">
+        <span className="studio-eyebrow">History</span>
+        <ul className="console-plain-list">
+          {order.history.map((h, i) => (
+            <li key={i}>
+              <span>
+                <strong>{ORDER_STATUS_LABEL[h.status] || h.status}</strong>
+                {h.note && <span className="studio-muted"> · {h.note}</span>}
+                {h.customerNotified && <span className="studio-muted"> · customer emailed</span>}
+              </span>
+              <span className="studio-muted">
+                {fmtDateTime(h.at)} · {h.actor}
+              </span>
+            </li>
+          ))}
+        </ul>
+        {!locked && (
+          <button className="studio-btn ghost" disabled={busy} onClick={() => run(() => notifyOrder(order.id), "Status email sent again.")}>
+            Re-send status email
+          </button>
+        )}
+      </div>
+
+      <div className="console-subgroup">
+        <span className="studio-eyebrow">Internal notes (not shown to the customer)</span>
+        <textarea rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} style={{ width: "100%" }} />
+        <button
+          className="studio-btn ghost"
+          disabled={busy || notes === order.adminNotes}
+          onClick={() =>
+            run(async () => {
+              const r = await saveOrderNotes(order.id, notes);
+              onChange(r.order);
+            }, "Note saved.")
+          }
+        >
+          Save note
+        </button>
+      </div>
+    </div>
+  );
+}
 
 function AdminOrders() {
   const [orders, setOrders] = useState<AdminOrder[]>([]);
   const [tab, setTab] = useState("open");
   const [query, setQuery] = useState("");
   const [openId, setOpenId] = useState<number | null>(null);
-  const [busyId, setBusyId] = useState<number | null>(null);
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
   const [loading, setLoading] = useState(true);
+  const { Messages, setError } = useAction();
 
-  async function load() {
-    try {
-      setOrders(await getOrders());
-      setError("");
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setLoading(false);
-    }
-  }
+  const load = useCallback(
+    () =>
+      getOrders({ view: tab === "unpaid" ? "all" : "" })
+        .then(setOrders)
+        .catch((e: Error) => setError(e.message))
+        .finally(() => setLoading(false)),
+    [tab, setError]
+  );
 
   useEffect(() => {
-    // Deferred so the fetch's state updates never run inside the effect body.
-    const timer = window.setTimeout(load, 0);
-    return () => window.clearTimeout(timer);
-  }, []);
+    load();
+  }, [load]);
 
   const rows = useMemo(() => {
     const needle = query.toLowerCase().trim();
-
     return orders.filter((o) => {
       const matchesTab =
         tab === "all"
@@ -85,378 +362,99 @@ function AdminOrders() {
             : tab === "unpaid"
               ? UNPAID.includes(o.status)
               : o.status === tab;
-
-      const haystack = [
-        o.orderNumber,
-        o.customer.firstName,
-        o.customer.lastName,
-        o.customer.email,
-        o.customer.phone || "",
-      ]
-        .join(" ")
-        .toLowerCase();
-
+      const haystack = [o.orderNumber, o.customer.firstName, o.customer.lastName, o.customer.email, o.customer.phone || ""].join(" ").toLowerCase();
       return matchesTab && haystack.includes(needle);
     });
   }, [orders, tab, query]);
 
-  const openCount = orders.filter((o) => OPEN.includes(o.status)).length;
-  // Money actually kept: paid orders less anything refunded.
-  const revenue = orders
-    .filter((o) => ["paid", "partially_refunded"].includes(o.paymentStatus))
-    .reduce((sum, o) => sum + o.total - o.amountRefunded, 0);
-  const isOwner = getAdminSession()?.role === "owner";
-  const [refundFor, setRefundFor] = useState<number | null>(null);
-  const [refundAmount, setRefundAmount] = useState("");
-  const paidCount = orders.filter((o) => !UNPAID.includes(o.status)).length;
-
-  async function changeStatus(id: number, status: string) {
-    setBusyId(id);
-
-    try {
-      await setOrderStatus(id, status);
-      setNotice(`Order updated to ${STATUS_LABEL[status] || status}. Use "Email guest" to let them know.`);
-      setOrders((prev) => prev.map((o) => (o.id === id ? { ...o, status } : o)));
-      setError("");
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusyId(null);
-    }
-  }
-
-  async function refund(order: AdminOrder) {
-    const remaining = Math.round((order.total - order.amountRefunded) * 100) / 100;
-    const amount = refundAmount.trim() === "" ? undefined : Number(refundAmount);
-    if (amount !== undefined && (!Number.isFinite(amount) || amount <= 0 || amount > remaining)) {
-      setError(`Enter a refund between $0.01 and ${money(remaining)}, or leave it empty for the full amount.`);
-      return;
-    }
-
-    setBusyId(order.id);
-    try {
-      const { order: updated } = await refundOrder(order.id, amount);
-      setOrders((prev) => prev.map((o) => (o.id === order.id ? { ...o, ...updated } : o)));
-      setRefundFor(null);
-      setRefundAmount("");
-      setError("");
-      setNotice(
-        `Refunded ${money(amount ?? remaining)} on ${order.orderNumber} through Stripe. The customer has been emailed. Stock is not returned automatically — adjust it in Inventory if the items came back.`
-      );
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusyId(null);
-    }
-  }
-
-  async function notify(order: AdminOrder) {
-    setBusyId(order.id);
-
-    try {
-      await notifyOrder(order.id);
-      setNotice(`${order.customer.email} emailed about ${order.orderNumber}.`);
-      setError("");
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusyId(null);
-    }
-  }
+  const open = orders.find((o) => o.id === openId) || null;
+  const replace = (o: AdminOrder) => setOrders((prev) => prev.map((x) => (x.id === o.id ? { ...x, ...o } : x)));
 
   return (
     <div className="studio-page">
       <header className="studio-head">
         <div>
-          <div className="studio-eyebrow">Studio console</div>
-          <h1>Shop orders</h1>
+          <div className="studio-eyebrow">Shop</div>
+          <h1>Orders</h1>
         </div>
-
-        <span className="studio-muted">
-          Orders appear here once Stripe confirms payment. Open one to see the
-          items and the pick-up studio or delivery address.
-        </span>
+        <span className="studio-muted">{orders.filter((o) => OPEN.includes(o.status)).length} orders to pack, send or hand over.</span>
       </header>
 
-      {error && (
-        <p className="studio-error" role="alert">
-          {error}
-        </p>
-      )}
+      <Messages />
 
-      <div className="studio-kpis">
-        {[
-          { label: "Paid orders", value: String(paidCount), sub: "All time" },
-          {
-            label: "Needs action",
-            value: String(openCount),
-            sub: "New, processing or ready",
-            warn: openCount > 0,
-          },
-          {
-            label: "Order value",
-            value: money(revenue),
-            sub: "AUD paid, less refunds",
-          },
-        ].map((k) => (
-          <div className="studio-kpi" key={k.label}>
-            <div className="studio-eyebrow">{k.label}</div>
-            <div className={`studio-kpi-value ${k.warn ? "warn" : ""}`}>
-              <span>{k.value}</span>
-            </div>
-            <div className="studio-muted">{k.sub}</div>
-          </div>
-        ))}
-      </div>
-
-      <div className="studio-card studio-toolbar">
+      <div className="studio-toolbar console-filters">
         <div className="studio-pills">
-          {["open", "all", ...STATUSES, "unpaid"].map((key) => (
-            <button
-              key={key}
-              className={tab === key ? "active" : ""}
-              aria-pressed={tab === key}
-              onClick={() => setTab(key)}
-            >
-              {key === "open"
-                ? "Needs action"
-                : key === "all"
-                  ? "All paid"
-                  : key === "unpaid"
-                    ? "Unpaid checkouts"
-                    : STATUS_LABEL[key] || key}
+          {TABS.map(([k, label]) => (
+            <button key={k} className={tab === k ? "active" : ""} onClick={() => setTab(k)}>
+              {label}
             </button>
           ))}
         </div>
-
-        <input
-          className="studio-search"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder="Search order, name or email"
-        />
+        <label className="studio-search">
+          <i className="fa-solid fa-magnifying-glass" aria-hidden="true"></i>
+          <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Order number, name, email or phone" />
+        </label>
       </div>
 
-      <div className="studio-stack">
-        {loading ? (
-          <p className="studio-muted">Loading orders…</p>
-        ) : rows.length === 0 ? (
-          <div className="studio-card studio-empty">
-            <h3>Nothing here</h3>
-            <p>No orders match that filter.</p>
-          </div>
-        ) : (
-          rows.map((o) => {
-            const expanded = openId === o.id;
-
-            return (
-              <div className="studio-card studio-request" key={o.id}>
-                <span className="studio-avatar">
-                  {(o.customer.firstName || "?").slice(0, 1)}
-                </span>
-
-                <div className="studio-request-body">
-                  <div className="studio-request-top">
-                    <strong>
-                      {o.customer.firstName || o.customer.lastName
-                        ? `${o.customer.firstName} ${o.customer.lastName}`
-                        : "Checkout not completed"}
-                    </strong>
+      <div className={`console-two-col ${open ? "with-panel" : "single"}`}>
+        <div className="studio-card studio-table-card scroll-x">
+          <table className="console-table full">
+            <thead>
+              <tr>
+                <th>Order</th>
+                <th>Customer</th>
+                <th>How</th>
+                <th className="num">Total</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {loading && (
+                <tr>
+                  <td colSpan={5} className="studio-muted">
+                    Loading orders…
+                  </td>
+                </tr>
+              )}
+              {!loading && rows.length === 0 && (
+                <tr>
+                  <td colSpan={5} className="studio-muted">
+                    No orders here.
+                  </td>
+                </tr>
+              )}
+              {rows.map((o) => (
+                <tr key={o.id} className={`clickable ${openId === o.id ? "active" : ""}`} onClick={() => setOpenId(o.id)}>
+                  <td>
                     <span className="studio-ref">{o.orderNumber}</span>
-                    <span className="studio-eyebrow">
-                      {dLabel(String(o.createdAt).slice(0, 10))}
-                    </span>
-                  </div>
+                    <div className="studio-muted">{fmtDateTime(o.createdAt)}</div>
+                  </td>
+                  <td>
+                    {o.customer.firstName} {o.customer.lastName}
+                    <div className="studio-muted">{o.items.reduce((n, i) => n + i.qty, 0)} items</div>
+                  </td>
+                  <td className="studio-muted">
+                    {o.fulfilment === "pickup" ? `Pick-up · ${o.pickupStudioName}` : `${o.shippingMethod === "express" ? "Express" : "Delivery"} · ${o.deliveryAddress?.state || ""}`}
+                  </td>
+                  <td className="num">{aud(o.total)}</td>
+                  <td>
+                    <span className={`studio-badge ${TONE[o.status] || ""}`}>{ORDER_STATUS_LABEL[o.status] || o.status}</span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
 
-                  <div className="studio-muted">
-                    {o.items.length} item{o.items.length === 1 ? "" : "s"} ·{" "}
-                    {money(o.total)} ·{" "}
-                    {o.fulfilment === "pickup"
-                      ? `Pick-up at ${o.pickupStudioName || o.pickupStudio}`
-                      : "Delivery"}
-                    {o.customer.email ? ` · ${o.customer.email}` : ""} ·{" "}
-                    <span className={`studio-badge ${o.status}`}>
-                      {STATUS_LABEL[o.status] || o.status}
-                    </span>
-                  </div>
-
-                  {expanded && (
-                    <div className="studio-drawer-move">
-                      <div className="studio-moves">
-                        {o.items.map((item, index) => (
-                          <div key={`${item.name}-${index}`}>
-                            <div>
-                              <span>{item.name}</span>
-                              <div className="studio-eyebrow">
-                                {item.qty} × {money(item.price)}
-                              </div>
-                            </div>
-                            <span className="mono">
-                              {money(item.qty * item.price)}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-
-                      <dl className="studio-rows" style={{ marginTop: 12 }}>
-                        <div>
-                          <dt>Subtotal</dt>
-                          <dd>{money(o.subtotal)}</dd>
-                        </div>
-                        {o.discountAmount > 0 && (
-                          <div>
-                            <dt>Discount{o.discountCode ? ` (${o.discountCode})` : ""}</dt>
-                            <dd>−{money(o.discountAmount)}</dd>
-                          </div>
-                        )}
-                        <div>
-                          <dt>{o.fulfilment === "pickup" ? "Pick-up" : "Delivery"}</dt>
-                          <dd>{o.deliveryFee > 0 ? money(o.deliveryFee) : "Free"}</dd>
-                        </div>
-                        <div>
-                          <dt>Total (AUD)</dt>
-                          <dd>{money(o.total)}</dd>
-                        </div>
-                        {o.gstRegistered && (
-                          <div>
-                            <dt>Includes GST</dt>
-                            <dd>{money(o.gstAmount)}</dd>
-                          </div>
-                        )}
-                        {o.amountRefunded > 0 && (
-                          <div>
-                            <dt>Refunded</dt>
-                            <dd>−{money(o.amountRefunded)}</dd>
-                          </div>
-                        )}
-                        {o.stripePaymentIntent && (
-                          <div>
-                            <dt>Stripe payment</dt>
-                            <dd className="mono">{o.stripePaymentIntent}</dd>
-                          </div>
-                        )}
-                      </dl>
-
-                      {o.stockShortfall && o.stockShortfall.length > 0 && (
-                        <p className="studio-error" role="alert">
-                          Stock was short when this order was paid:{" "}
-                          {o.stockShortfall.map((s) => `${s.missing} × ${s.item} at ${s.studio}`).join(", ")}.
-                          Restock or contact the customer.
-                        </p>
-                      )}
-
-                      {o.status === "payment_review" && (
-                        <p className="studio-error" role="alert">
-                          Stripe charged a different amount from this order's total. Check
-                          the payment in Stripe before fulfilling.
-                        </p>
-                      )}
-
-                      {o.invoiceUrl && (
-                        <p className="studio-muted">
-                          <a href={o.invoiceUrl} target="_blank" rel="noopener noreferrer">
-                            {o.gstRegistered ? "Open tax invoice" : "Open receipt"}
-                          </a>
-                        </p>
-                      )}
-
-                      {isOwner && ["paid", "partially_refunded"].includes(o.paymentStatus) && o.stripePaymentIntent && (
-                        <div className="studio-move-row" style={{ marginTop: 12 }}>
-                          {refundFor === o.id ? (
-                            <>
-                              <input
-                                type="number"
-                                min="0.01"
-                                step="0.01"
-                                value={refundAmount}
-                                onChange={(e) => setRefundAmount(e.target.value)}
-                                placeholder={`Full: ${money(o.total - o.amountRefunded)}`}
-                                aria-label={`Refund amount for ${o.orderNumber}`}
-                              />
-                              <button
-                                className="studio-btn danger"
-                                disabled={busyId === o.id}
-                                onClick={() => refund(o)}
-                              >
-                                Confirm refund
-                              </button>
-                              <button className="studio-btn ghost" onClick={() => setRefundFor(null)}>
-                                Keep payment
-                              </button>
-                            </>
-                          ) : (
-                            <button
-                              className="studio-btn ghost"
-                              onClick={() => {
-                                setRefundFor(o.id);
-                                setRefundAmount("");
-                              }}
-                            >
-                              Refund…
-                            </button>
-                          )}
-                        </div>
-                      )}
-
-                      <p className="studio-muted" style={{ marginTop: 12 }}>
-                        {o.fulfilment === "pickup"
-                          ? `Collect from ${o.pickupStudioName || o.pickupStudio}`
-                          : `${o.customer.address}, ${o.customer.city} ${o.customer.postcode}`}
-                        {o.customer.phone ? ` · ${o.customer.phone}` : ""}
-                        {o.paidAt
-                          ? ` · paid ${new Date(o.paidAt).toLocaleString("en-AU", { timeZone: "Australia/Sydney" })}`
-                          : ""}
-                      </p>
-
-                      {o.customer.notes && (
-                        <p className="studio-note">{o.customer.notes}</p>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                <div className="studio-request-actions">
-                  <span className={`studio-badge ${PAYMENT_TONE[o.paymentStatus] || "pending"}`}>
-                    {PAYMENT_LABEL[o.paymentStatus] || o.paymentStatus}
-                  </span>
-
-                  {!UNPAID.includes(o.status) && o.status !== "refunded" && (
-                    <select
-                      value={o.status}
-                      disabled={busyId === o.id}
-                      aria-label={`Status of ${o.orderNumber}`}
-                      onChange={(e) => changeStatus(o.id, e.target.value)}
-                    >
-                      {(STATUSES.includes(o.status) ? STATUSES : [o.status, ...STATUSES]).map((s) => (
-                        <option key={s} value={s}>
-                          {STATUS_LABEL[s] || s}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-
-                  <button
-                    className="studio-btn solid"
-                    disabled={busyId === o.id || UNPAID.includes(o.status) || !o.customer.email}
-                    onClick={() => notify(o)}
-                  >
-                    {busyId === o.id ? "Sending…" : "Email guest"}
-                  </button>
-
-                  <button
-                    className="studio-btn ghost"
-                    onClick={() => setOpenId(expanded ? null : o.id)}
-                  >
-                    {expanded ? "Hide" : "Details"}
-                  </button>
-                </div>
-              </div>
-            );
-          })
+        {open && (
+          <aside className="studio-card console-sticky">
+            <button className="studio-icon-btn" style={{ float: "right" }} onClick={() => setOpenId(null)} aria-label="Close">
+              ×
+            </button>
+            <OrderPanel key={`${open.id}-${open.status}-${open.amountRefunded}`} order={open} onChange={replace} />
+          </aside>
         )}
       </div>
-
-      {notice && <p className="studio-muted">{notice}</p>}
     </div>
   );
 }

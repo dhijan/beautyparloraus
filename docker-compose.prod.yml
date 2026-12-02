@@ -1,0 +1,39 @@
+# Production on a public server: adds Caddy in front of the website for
+# HTTPS (free Let's Encrypt certificates, renewed automatically).
+#
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+#
+# Set DOMAIN, PUBLIC_SITE_URL and FRONTEND_URL in .env first (see DEPLOYMENT.md).
+# Only ports 80 and 443 are published; the website, API and database stay on
+# the private Docker network.
+
+services:
+  frontend:
+    ports: !reset []
+
+  backend:
+    environment:
+      # Caddy -> Nginx -> API: two proxies in front of the API.
+      TRUST_PROXY_HOPS: 2
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      frontend:
+        condition: service_healthy
+    environment:
+      DOMAIN: ${DOMAIN:?Set DOMAIN in .env, e.g. browbeautyhub.com.au}
+      ACME_EMAIL: ${ACME_EMAIL:-}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -1,12 +1,14 @@
 @echo off
 title Brow Beauty Hub - admin
-rem Opens the admin dashboard, starting everything first if it is not running.
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\preview.ps1" admin
+rem Starts everything if needed, then opens the admin dashboard.
+cd /d "%~dp0"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\bbh.ps1" start -NoBrowser
 if errorlevel 1 (
   echo.
-  echo Startup failed. Read the message above.
+  echo Something went wrong. Read the message above.
   pause
   exit /b 1
 )
-timeout /t 8 >nul 2>nul
-exit /b 0
+for /f "tokens=2 delims==" %%p in ('findstr /b "WEBSITE_PORT=" .env') do set PORT=%%p
+if "%PORT%"=="" set PORT=8080
+start "" "http://localhost:%PORT%/admin"

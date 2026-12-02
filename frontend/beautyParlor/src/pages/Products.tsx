@@ -1,62 +1,56 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import {
-  CAT_IMAGES,
-  CAT_LABELS,
-  fmtPrice,
-  splitVariant,
-} from "../data/shopProducts";
-import { cancelCheckout, getCheckoutConfig, getShopProducts } from "../api/shopApi";
+import { FALLBACK_PRODUCT_IMAGE, fmtPrice } from "../data/shopProducts";
+import { cancelCheckout, getCategories, getCheckoutConfig, getShopProducts } from "../api/shopApi";
 import { useCart } from "../lib/cart";
-import { shopPerks } from "../data/bbhData";
-import type { ShopCategory, ShopProduct } from "../types/shop";
+import { useSection } from "../lib/siteContent";
+import { useSeo } from "../lib/seo";
+import { mediaUrl } from "../lib/media";
+import SmartLink from "../components/SmartLink";
+import type { ShopCategoryRecord, ShopProduct } from "../types/shop";
 
 const PAGE_SIZE = 12;
-const ENQUIRY_EMAIL = "eyebrowbeautyhub@gmail.com";
 
 // With cart checkout on, anything with a price can be bought. Without it,
 // the shop falls back to each product's own Stripe Payment Link. Anything
 // else becomes an email enquiry.
 function isBuyable(product: ShopProduct, cartCheckout: boolean) {
-  const priced = product.price !== null && product.price > 0;
+  const priced = product.currentPrice !== null && product.currentPrice > 0;
   return priced && (cartCheckout || Boolean(product.paymentLink));
 }
 
 interface ProductGroup {
-  base: string;
-  cat: ShopCategory;
+  key: string;
+  name: string;
+  cat: string;
+  categoryName: string;
   variants: ShopProduct[];
-  sizes: (string | null)[];
   minPrice: number;
   buyable: boolean;
 }
 
-function groupBySize(products: ShopProduct[], cartCheckout: boolean): ProductGroup[] {
+/** Sizes and shades of one product are shown as one card. */
+function groupVariants(products: ShopProduct[], cartCheckout: boolean): ProductGroup[] {
   const groups = new Map<string, ProductGroup>();
 
   for (const product of products) {
-    const { base, size } = splitVariant(product.name);
-    const group = groups.get(base);
-
-    if (group) {
-      group.variants.push(product);
-      group.sizes.push(size);
-    } else {
-      groups.set(base, {
-        base,
+    const key = product.variantGroup || product.name;
+    const group = groups.get(key);
+    if (group) group.variants.push(product);
+    else
+      groups.set(key, {
+        key,
+        name: key,
         cat: product.cat,
+        categoryName: product.categoryName,
         variants: [product],
-        sizes: [size],
         minPrice: 0,
         buyable: false,
       });
-    }
   }
 
   for (const group of groups.values()) {
-    group.minPrice = Math.min(
-      ...group.variants.map((v) => Number(v.price ?? Infinity))
-    );
+    group.minPrice = Math.min(...group.variants.map((v) => Number(v.currentPrice ?? Infinity)));
     group.buyable = group.variants.some((v) => isBuyable(v, cartCheckout));
   }
 
@@ -64,24 +58,30 @@ function groupBySize(products: ShopProduct[], cartCheckout: boolean): ProductGro
 }
 
 function Products() {
+  const page = useSection("shopPage");
+  const global = useSection("global");
+  useSeo("shop");
+
   const [products, setProducts] = useState<ShopProduct[]>([]);
+  const [categories, setCategories] = useState<ShopCategoryRecord[]>([]);
   const [checkoutOn, setCheckoutOn] = useState(false);
   const [added, setAdded] = useState<number | null>(null);
-  const [params] = useSearchParams();
+  const [params, setParams] = useSearchParams();
   const cart = useCart();
   const [loadingProducts, setLoadingProducts] = useState(true);
   const [loadError, setLoadError] = useState("");
 
-  const [activeFilter, setActiveFilter] = useState("all");
+  const activeFilter = params.get("category") || "all";
   const [activeSort, setActiveSort] = useState("default");
   const [searchQuery, setSearchQuery] = useState("");
-  const [page, setPage] = useState(1);
+  const [pageNo, setPageNo] = useState(1);
+  const [inStockOnly, setInStockOnly] = useState(false);
 
-  // group base name -> chosen variant id
+  // group key -> chosen variant id
   const [chosen, setChosen] = useState<Record<string, number>>({});
 
-  // Back from Stripe without paying: close that checkout so it can no longer
-  // be paid. The cart itself stays as it was.
+  // Back from Stripe without paying (older links): close that checkout so it
+  // can no longer be paid. The cart itself stays as it was.
   const cancelledOrder = params.get("checkout") === "cancelled" ? params.get("order") : null;
   const { checkoutKey } = cart;
   useEffect(() => {
@@ -89,14 +89,16 @@ function Products() {
   }, [cancelledOrder, checkoutKey]);
 
   useEffect(() => {
-    async function loadProducts() {
+    async function load() {
       try {
-        const [list, config] = await Promise.all([
+        const [list, config, cats] = await Promise.all([
           getShopProducts(),
           getCheckoutConfig().catch(() => null),
+          getCategories("product").catch(() => []),
         ]);
         setCheckoutOn(Boolean(config?.enabled));
         setProducts(list);
+        setCategories(cats);
       } catch {
         setLoadError("Could not load products. Please try again shortly.");
       } finally {
@@ -104,82 +106,69 @@ function Products() {
       }
     }
 
-    loadProducts();
+    load();
   }, []);
 
-
-  // Only offer filters for categories that actually have products.
-  const filters = useMemo<("all" | ShopCategory)[]>(
-    () => ["all", ...new Set(products.map((product) => product.cat))],
-    [products]
-  );
+  // Only offer filters for categories that actually have products, in the
+  // order the owner set.
+  const filters = useMemo(() => {
+    const used = new Set(products.map((p) => p.cat));
+    return categories.filter((c) => used.has(c.slug));
+  }, [products, categories]);
 
   const groups = useMemo(() => {
     let list = products;
 
-    if (activeFilter !== "all") {
-      list = list.filter((product) => product.cat === activeFilter);
-    }
+    if (activeFilter !== "all") list = list.filter((product) => product.cat === activeFilter);
 
     if (searchQuery.trim()) {
       const query = searchQuery.toLowerCase();
       list = list.filter((product) =>
-        product.name.toLowerCase().includes(query)
+        `${product.name} ${product.desc} ${product.categoryName}`.toLowerCase().includes(query)
       );
     }
 
-    const grouped = groupBySize(list, checkoutOn);
+    if (inStockOnly) list = list.filter((product) => product.inStock);
 
-    // Sorting uses the group's lowest price, not the selected variant's, so
-    // picking a different size never reshuffles the grid under the cursor.
-    if (activeSort === "az") {
-      grouped.sort((a, b) => a.base.localeCompare(b.base));
-    }
+    const grouped = groupVariants(list, checkoutOn);
 
-    if (activeSort === "za") {
-      grouped.sort((a, b) => b.base.localeCompare(a.base));
-    }
-
-    if (activeSort === "lohi") {
-      grouped.sort((a, b) => a.minPrice - b.minPrice);
-    }
-
-    if (activeSort === "hilo") {
-      grouped.sort((a, b) => b.minPrice - a.minPrice);
-    }
+    // Sorting uses the group's lowest price, so picking a different size never
+    // reshuffles the grid under the cursor.
+    if (activeSort === "az") grouped.sort((a, b) => a.name.localeCompare(b.name));
+    if (activeSort === "za") grouped.sort((a, b) => b.name.localeCompare(a.name));
+    if (activeSort === "lohi") grouped.sort((a, b) => a.minPrice - b.minPrice);
+    if (activeSort === "hilo") grouped.sort((a, b) => b.minPrice - a.minPrice);
 
     // Enquiry-only products always sink to the bottom, whatever the sort.
     return grouped.sort((a, b) => Number(b.buyable) - Number(a.buyable));
-  }, [products, activeFilter, activeSort, searchQuery, checkoutOn]);
+  }, [products, activeFilter, activeSort, searchQuery, checkoutOn, inStockOnly]);
 
   const pageCount = Math.max(1, Math.ceil(groups.length / PAGE_SIZE));
-  const currentPage = Math.min(page, pageCount);
-  const visibleGroups = groups.slice(
-    (currentPage - 1) * PAGE_SIZE,
-    currentPage * PAGE_SIZE
-  );
+  const currentPage = Math.min(pageNo, pageCount);
+  const visibleGroups = groups.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
 
-  // Default to the cheapest buyable size so a card never opens on a variant
-  // that has no payment link while a purchasable one exists.
+  // Default to the cheapest buyable variant in stock.
   const selectedVariant = (group: ProductGroup) => {
-    const picked = group.variants.find((v) => v.id === chosen[group.base]);
+    const picked = group.variants.find((v) => v.id === chosen[group.key]);
     if (picked) return picked;
 
     const buyable = group.variants
       .filter((v) => isBuyable(v, checkoutOn))
-      .sort((a, b) => Number(a.price) - Number(b.price));
+      .sort((a, b) => Number(b.inStock) - Number(a.inStock) || Number(a.currentPrice) - Number(b.currentPrice));
 
     return buyable[0] || group.variants[0];
   };
 
-  // Buyable products link straight to their Stripe Payment Link; everything
-  // else opens a pre-addressed email, since there is no contact page.
-  const buyHref = (product: ShopProduct) =>
-    isBuyable(product, checkoutOn)
-      ? (product.paymentLink as string)
-      : `mailto:${ENQUIRY_EMAIL}?subject=${encodeURIComponent(
-          `Product enquiry — ${product.name}`
-        )}`;
+  const enquireHref = (product: ShopProduct) =>
+    `mailto:${global.email}?subject=${encodeURIComponent(`Product enquiry — ${product.name}`)}`;
+
+  const setFilter = (slug: string) => {
+    const next = new URLSearchParams(params);
+    if (slug === "all") next.delete("category");
+    else next.set("category", slug);
+    setParams(next, { replace: true });
+    setPageNo(1);
+  };
 
   return (
     <main className="bbh-page">
@@ -190,45 +179,32 @@ function Products() {
           </Link>
 
           <h1 className="bbh-display bbh-h1 bbh-fade-up">
-            The <em>shop</em>
+            {page.title} <em>{page.titleEmphasis}</em>
           </h1>
 
-          <p
-            className="bbh-lede bbh-fade-up"
-            style={{ maxWidth: 440, marginTop: 18, animationDelay: "0.12s" }}
-          >
-            The same products our therapists reach for in the studio — nothing
-            on this shelf we would not use on you. Free pick-up from any of our
-            four locations.
+          <p className="bbh-lede bbh-fade-up" style={{ maxWidth: 440, marginTop: 18, animationDelay: "0.12s" }}>
+            {page.lede}
           </p>
         </div>
 
         <div className="bbh-filters">
+          <button className={activeFilter === "all" ? "active" : ""} aria-pressed={activeFilter === "all"} onClick={() => setFilter("all")}>
+            All
+          </button>
           {filters.map((cat) => (
             <button
-              key={cat}
-              className={activeFilter === cat ? "active" : ""}
-              aria-pressed={activeFilter === cat}
-              onClick={() => {
-                setActiveFilter(cat);
-                setPage(1);
-              }}
+              key={cat.id}
+              className={activeFilter === cat.slug ? "active" : ""}
+              aria-pressed={activeFilter === cat.slug}
+              onClick={() => setFilter(cat.slug)}
             >
-              {cat === "all" ? "All" : CAT_LABELS[cat]}
+              {cat.name}
             </button>
           ))}
         </div>
       </div>
 
-      <div
-        style={{
-          display: "flex",
-          gap: 16,
-          flexWrap: "wrap",
-          alignItems: "center",
-          marginTop: 40,
-        }}
-      >
+      <div style={{ display: "flex", gap: 16, flexWrap: "wrap", alignItems: "center", marginTop: 40 }}>
         <label className="bbh-search" style={{ flex: "1 1 280px" }}>
           <i className="fa-solid fa-magnifying-glass" aria-hidden="true"></i>
           <input
@@ -238,7 +214,7 @@ function Products() {
             value={searchQuery}
             onChange={(event) => {
               setSearchQuery(event.target.value);
-              setPage(1);
+              setPageNo(1);
             }}
           />
         </label>
@@ -250,16 +226,9 @@ function Products() {
             aria-label="Sort products"
             onChange={(event) => {
               setActiveSort(event.target.value);
-              setPage(1);
+              setPageNo(1);
             }}
-            style={{
-              border: 0,
-              background: "transparent",
-              font: "inherit",
-              color: "inherit",
-              outline: "none",
-              cursor: "pointer",
-            }}
+            style={{ border: 0, background: "transparent", font: "inherit", color: "inherit", outline: "none", cursor: "pointer" }}
           >
             <option value="default">Default</option>
             <option value="az">Name A–Z</option>
@@ -267,6 +236,19 @@ function Products() {
             <option value="lohi">Price: Low–High</option>
             <option value="hilo">Price: High–Low</option>
           </select>
+        </label>
+
+        <label className="bbh-search" style={{ flex: "0 0 auto", cursor: "pointer" }}>
+          <input
+            type="checkbox"
+            checked={inStockOnly}
+            onChange={(e) => {
+              setInStockOnly(e.target.checked);
+              setPageNo(1);
+            }}
+            style={{ width: "auto" }}
+          />
+          <span className="bbh-meta">In stock only</span>
         </label>
       </div>
 
@@ -287,9 +269,7 @@ function Products() {
         <p className="bbh-note" style={{ marginTop: 22 }}>
           {loadingProducts
             ? "Loading products…"
-            : `Showing ${visibleGroups.length} of ${groups.length} product${
-                groups.length !== 1 ? "s" : ""
-              }`}
+            : `Showing ${visibleGroups.length} of ${groups.length} product${groups.length !== 1 ? "s" : ""}`}
         </p>
       )}
 
@@ -297,46 +277,46 @@ function Products() {
         {visibleGroups.map((group, index) => {
           const variant = selectedVariant(group);
           const buyable = isBuyable(variant, checkoutOn);
+          const low = variant.stock !== null && variant.stock !== undefined && variant.stock > 0 && variant.stock <= 3;
 
           return (
-            <article
-              key={group.base}
-              className="bbh-prod bbh-shop-card bbh-glass bbh-lift"
-              data-reveal={index % 3}
-            >
-              <div className="bbh-thumb">
+            <article key={group.key} className="bbh-prod bbh-shop-card bbh-glass bbh-lift" data-reveal={index % 3}>
+              <Link to={`/shop/product/${variant.id}`} className="bbh-thumb" aria-label={`View ${group.name}`}>
                 <img
-                  src={variant.imageUrl || CAT_IMAGES[variant.cat]}
-                  alt={group.base}
+                  src={mediaUrl(variant.imageUrl) || FALLBACK_PRODUCT_IMAGE}
+                  alt={variant.images.find((i) => i.isPrimary)?.altText || group.name}
                   loading="lazy"
                 />
+                {variant.salePrice !== null ? (
+                  <span className="tag ink">Sale</span>
+                ) : (
+                  variant.tag && <span className="tag ink">{variant.tag}</span>
+                )}
+              </Link>
 
-                {variant.tag && <span className="tag ink">{variant.tag}</span>}
-              </div>
+              <span className="cat">{group.categoryName}</span>
 
-              <span className="cat">{CAT_LABELS[group.cat]}</span>
-
-              <h3>{group.base}</h3>
+              <h3>
+                <Link to={`/shop/product/${variant.id}`} style={{ color: "inherit", textDecoration: "none" }}>
+                  {group.name}
+                </Link>
+              </h3>
 
               <p>{variant.desc}</p>
 
               {group.variants.length > 1 && (
-                <div
-                  className="bbh-sizes"
-                  role="radiogroup"
-                  aria-label={`Size for ${group.base}`}
-                >
-                  {group.variants.map((option, optionIndex) => (
+                <div className="bbh-sizes" role="radiogroup" aria-label={`Options for ${group.name}`}>
+                  {group.variants.map((option) => (
                     <button
                       key={option.id}
                       role="radio"
                       aria-checked={option.id === variant.id}
                       className={option.id === variant.id ? "active" : ""}
-                      onClick={() =>
-                        setChosen({ ...chosen, [group.base]: option.id })
-                      }
+                      onClick={() => setChosen({ ...chosen, [group.key]: option.id })}
+                      title={option.inStock ? undefined : "Out of stock"}
                     >
-                      {group.sizes[optionIndex] || "Standard"}
+                      {option.variantLabel || "Standard"}
+                      {!option.inStock ? " · sold out" : ""}
                     </button>
                   ))}
                 </div>
@@ -344,13 +324,15 @@ function Products() {
 
               <div className="bbh-shop-foot">
                 <div className="meta">
-                  <span className="bbh-price">{fmtPrice(variant.price)}</span>
-                  {group.sizes.length === 1 && group.sizes[0] && (
-                    <span className="sub">{group.sizes[0]}</span>
-                  )}
+                  <span className="bbh-price">
+                    {variant.salePrice !== null && <s className="bbh-was">{fmtPrice(variant.price)}</s>}{" "}
+                    {fmtPrice(variant.currentPrice)}
+                  </span>
+                  {group.variants.length === 1 && variant.variantLabel && <span className="sub">{variant.variantLabel}</span>}
+                  {low && <span className="sub">Only {variant.stock} left</span>}
                 </div>
 
-                {buyable && checkoutOn && variant.stock === 0 ? (
+                {buyable && checkoutOn && !variant.inStock ? (
                   <button className="bbh-btn sm bbh-sold-out" disabled>
                     Out of stock
                   </button>
@@ -358,25 +340,29 @@ function Products() {
                   <button
                     className="bbh-btn sm"
                     onClick={() => {
-                      cart.add({
-                        id: variant.id,
-                        name: variant.name,
-                        price: Number(variant.price),
-                        imageUrl: variant.imageUrl,
-                      });
+                      cart.add(
+                        {
+                          id: variant.id,
+                          name: variant.name,
+                          price: Number(variant.currentPrice),
+                          imageUrl: variant.imageUrl,
+                        },
+                        1,
+                        variant.stock ?? undefined
+                      );
                       setAdded(variant.id);
                       window.setTimeout(() => setAdded(null), 1600);
                     }}
                   >
                     {added === variant.id ? "Added ✓" : "Add to cart"}
                   </button>
+                ) : buyable ? (
+                  <a className="bbh-btn sm" href={variant.paymentLink as string} rel="noopener noreferrer">
+                    Buy now
+                  </a>
                 ) : (
-                  <a
-                    className="bbh-btn sm"
-                    href={buyHref(variant)}
-                    rel={buyable ? "noopener noreferrer" : undefined}
-                  >
-                    {buyable ? "Buy now" : "Enquire"}
+                  <a className="bbh-btn sm" href={enquireHref(variant)}>
+                    Enquire
                   </a>
                 )}
               </div>
@@ -387,11 +373,7 @@ function Products() {
 
       {pageCount > 1 && (
         <nav className="bbh-pager" aria-label="Product pages">
-          <button
-            className="bbh-btn sm outline"
-            onClick={() => setPage(currentPage - 1)}
-            disabled={currentPage === 1}
-          >
+          <button className="bbh-btn sm outline" onClick={() => setPageNo(currentPage - 1)} disabled={currentPage === 1}>
             ← Prev
           </button>
 
@@ -399,69 +381,44 @@ function Products() {
             Page {currentPage} of {pageCount}
           </span>
 
-          <button
-            className="bbh-btn sm outline"
-            onClick={() => setPage(currentPage + 1)}
-            disabled={currentPage === pageCount}
-          >
+          <button className="bbh-btn sm outline" onClick={() => setPageNo(currentPage + 1)} disabled={currentPage === pageCount}>
             Next →
           </button>
         </nav>
       )}
 
       <p className="bbh-note" style={{ marginTop: 26, textAlign: "center" }}>
-        All prices are in Australian dollars. Payments are processed securely by
-        Stripe — you will be redirected to complete your purchase.
+        All prices are in Australian dollars. Payments are processed securely by Stripe — you will be redirected to
+        complete your purchase.
       </p>
 
-      <div
-        className="bbh-dark bbh-cta-split"
-        data-reveal="0"
-        style={{ marginTop: 64 }}
-      >
+      <div className="bbh-dark bbh-cta-split" data-reveal="0" style={{ marginTop: 64 }}>
         <div className="bbh-dark-glow" data-parallax="-0.04"></div>
 
         <div>
-          <div className="bbh-eyebrow light">Not sure what suits you</div>
+          <div className="bbh-eyebrow light">{page.consultEyebrow}</div>
 
-          <h2
-            className="bbh-display"
-            style={{ marginTop: 18, fontSize: "clamp(30px,3.6vw,50px)" }}
-          >
-            Book a free product{" "}
-            <em style={{ color: "var(--bbh-brass)" }}>consultation</em>
+          <h2 className="bbh-display" style={{ marginTop: 18, fontSize: "clamp(30px,3.6vw,50px)" }}>
+            {page.consultTitle} <em style={{ color: "var(--bbh-brass)" }}>{page.consultTitleEmphasis}</em>
           </h2>
 
-          <p
-            style={{
-              margin: "16px 0 0",
-              maxWidth: 460,
-              fontSize: 15,
-              lineHeight: 1.62,
-              color: "rgba(242,239,233,.62)",
-            }}
-          >
-            Ten minutes with a therapist, in studio or over the phone — we will
-            build a routine around your treatment plan, not a shelf.
+          <p style={{ margin: "16px 0 0", maxWidth: 460, fontSize: 15, lineHeight: 1.62, color: "rgba(242,239,233,.62)" }}>
+            {page.consultText}
           </p>
         </div>
 
-        <Link className="bbh-btn cream" to="/book">
-          Book a consult
-        </Link>
+        <SmartLink className="bbh-btn cream" to={page.consultButton.link}>
+          {page.consultButton.text}
+        </SmartLink>
       </div>
 
       <div className="bbh-perks">
-        {shopPerks.map((perk, index) => (
-          <div
-            key={perk.title}
-            className="bbh-perk bbh-glass"
-            data-reveal={index}
-          >
+        {page.perks.map((perk, index) => (
+          <div key={`${perk.title}-${index}`} className="bbh-perk bbh-glass" data-reveal={index}>
             <span className="mark">{perk.mark}</span>
             <div>
               <h4>{perk.title}</h4>
-              <p>{perk.copy}</p>
+              <p>{perk.text}</p>
             </div>
           </div>
         ))}

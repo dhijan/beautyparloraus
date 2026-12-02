@@ -1,0 +1,246 @@
+/* Public website additions: product page, checkout fields, FAQ, policies,
+   announcement and preview bars. Built from the site's existing palette. */
+
+.bbh-content-wait {
+  min-height: 100vh;
+  background: var(--bbh-bg, #eae7e0);
+}
+
+.bbh-was {
+  margin-right: 6px;
+  color: rgba(23, 20, 15, 0.42);
+  font-size: 0.85em;
+}
+
+/* Announcement and preview bars. */
+.bbh-announce,
+.bbh-preview-bar {
+  position: relative;
+  z-index: 60;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  padding: 10px 46px;
+  font-size: 13.5px;
+  text-align: center;
+  background: var(--bbh-ink, #17140f);
+  color: var(--bbh-cream, #f4f2ed);
+}
+
+.bbh-preview-bar {
+  background: var(--bbh-brass, #cba37c);
+  color: var(--bbh-ink, #17140f);
+  font-weight: 600;
+}
+
+.bbh-announce-link {
+  color: var(--bbh-brass, #cba37c);
+  text-decoration: underline;
+}
+
+.bbh-announce button,
+.bbh-preview-bar button {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.bbh-announce button {
+  position: absolute;
+  right: 14px;
+  top: 50%;
+  transform: translateY(-50%);
+  font-size: 20px;
+  line-height: 1;
+}
+
+.bbh-preview-bar button {
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: var(--bbh-ink, #17140f);
+  color: var(--bbh-cream, #f4f2ed);
+}
+
+/* Product page. */
+.bbh-product {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+  gap: 48px;
+  align-items: start;
+}
+
+.bbh-product-gallery .bbh-thumb.main {
+  aspect-ratio: 1;
+  border-radius: 28px;
+  overflow: hidden;
+  position: relative;
+}
+
+.bbh-product-gallery .bbh-thumb.main img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.bbh-product-thumbs {
+  display: flex;
+  gap: 10px;
+  margin-top: 12px;
+  flex-wrap: wrap;
+}
+
+.bbh-product-thumbs button {
+  width: 74px;
+  height: 74px;
+  padding: 0;
+  border-radius: 14px;
+  overflow: hidden;
+  border: 2px solid transparent;
+  cursor: pointer;
+  background: none;
+}
+
+.bbh-product-thumbs button.active {
+  border-color: var(--bbh-ink, #17140f);
+}
+
+.bbh-product-thumbs img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.bbh-product-pickup {
+  list-style: none;
+  margin: 14px 0 0;
+  padding: 0;
+}
+
+.bbh-product-pickup li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid rgba(23, 20, 15, 0.08);
+  font-size: 14px;
+}
+
+.bbh-qty {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 999px;
+  border: 1px solid rgba(23, 20, 15, 0.15);
+}
+
+.bbh-qty button {
+  width: 34px;
+  height: 34px;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(23, 20, 15, 0.06);
+  font-size: 18px;
+  cursor: pointer;
+}
+
+.bbh-qty button:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.bbh-qty span {
+  min-width: 28px;
+  text-align: center;
+  font-weight: 600;
+}
+
+/* Checkout. */
+.bbh-field-error {
+  display: block;
+  margin-top: 4px;
+  font-size: 12.5px;
+  color: #93412a;
+}
+
+.bbh-cart-thumb {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  object-fit: cover;
+  margin-right: 10px;
+  vertical-align: middle;
+}
+
+.bbh-cart-lines.compact {
+  margin: 12px 0;
+}
+
+.bbh-cart-lines.compact li {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+}
+
+/* FAQ and policies. */
+.bbh-faq {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-width: 860px;
+}
+
+.bbh-faq-item {
+  padding: 20px 24px;
+  border-radius: 22px;
+}
+
+.bbh-faq-item summary {
+  cursor: pointer;
+  font-family: var(--bbh-serif, Georgia, serif);
+  font-size: 22px;
+  line-height: 1.25;
+}
+
+.bbh-faq-item p {
+  margin: 12px 0 0;
+  font-size: 15px;
+  line-height: 1.65;
+  color: rgba(23, 20, 15, 0.72);
+}
+
+.bbh-policy-text {
+  max-width: 780px;
+}
+
+.bbh-policy-text p {
+  margin: 0 0 18px;
+  font-size: 16px;
+  line-height: 1.75;
+  color: rgba(23, 20, 15, 0.78);
+}
+
+.bbh-footer-legal {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 14px;
+}
+
+.bbh-footer-legal a {
+  color: inherit;
+  opacity: 0.7;
+  text-decoration: none;
+}
+
+.bbh-footer-legal a:hover {
+  opacity: 1;
+}
+
+@media (max-width: 900px) {
+  .bbh-product {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 28px;
+  }
+}

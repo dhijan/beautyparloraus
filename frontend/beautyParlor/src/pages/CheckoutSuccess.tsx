@@ -89,13 +89,17 @@ function CheckoutSuccess() {
               <h2>
                 {status.fulfilment === "pickup"
                   ? `Collect from ${status.pickupStudio || "your chosen studio"}`
-                  : "Delivery in Australia"}
+                  : status.shippingMethod === "express"
+                    ? "Express delivery in Australia"
+                    : "Delivery in Australia"}
               </h2>
               <p>
                 {status.paymentStatus === "failed"
                   ? "Your bank declined or reversed this payment, so the order was not placed. Your cart is saved — please try again."
                   : status.paid
-                    ? "A confirmation is on its way to your email. We will let you know when your order is ready."
+                    ? `A confirmation with your order number is on its way to ${status.email || "your email"}. ${
+                        status.eta ? `${status.eta}. ` : ""
+                      }We will email you when your order ${status.fulfilment === "pickup" ? "is ready to collect" : "ships"}.`
                     : "Stripe has not confirmed this payment yet. Refresh in a minute; if you were charged, your order is safe."}
               </p>
             </div>

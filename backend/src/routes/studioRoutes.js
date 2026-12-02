@@ -20,6 +20,11 @@ const {
   getReports,
   getStudios,
   getAuditLog,
+  createStaff,
+  updateStaff,
+  recordBookingPayment,
+  refundBooking,
+  listBookings,
 } = require("../controllers/studioController");
 const {
   getInventory,
@@ -30,6 +35,8 @@ const {
   createOrder,
   receiveOrder,
   cancelOrder,
+  createItem,
+  updateItem,
 } = require("../controllers/inventoryController");
 const adminAuth = require("../middleware/adminAuth");
 const { requireRole } = adminAuth;
@@ -48,15 +55,21 @@ router.get("/context", anyone, getStudios);
 router.get("/day", anyone, getDayView);
 router.get("/requests", anyone, getRequests);
 
+router.get("/bookings", anyone, listBookings);
 router.post("/bookings", anyone, createWalkIn);
 router.get("/bookings/:ref", anyone, getBookingDetail);
 router.patch("/bookings/:ref", anyone, updateBooking);
+// Remaining balance taken at the studio; refunds of online payments.
+router.post("/bookings/:ref/payments", anyone, recordBookingPayment);
+router.post("/bookings/:ref/refund", managers, refundBooking);
 
 router.get("/clients", anyone, getClients);
 router.get("/clients/:phone", anyone, getClient);
 router.post("/clients/:phone/notes", anyone, addClientNote);
 
 router.get("/roster", anyone, getRoster);
+router.post("/staff", managers, createStaff);
+router.patch("/staff/:id/details", managers, updateStaff);
 router.patch("/staff/:id", managers, updateStaffHours);
 router.patch("/staff/:id/skills", managers, updateStaffSkills);
 
@@ -74,6 +87,8 @@ router.get("/audit", managers, getAuditLog);
 
 // Staff can see stock and record sales or usage; managers do the rest.
 router.get("/inventory", anyone, getInventory);
+router.post("/inventory/items", owners, createItem);
+router.patch("/inventory/items/:id", owners, updateItem);
 router.get("/inventory/:id/history", anyone, getItemHistory);
 router.post("/inventory/orders/:id/receive", managers, receiveOrder);
 router.delete("/inventory/orders/:id", managers, cancelOrder);

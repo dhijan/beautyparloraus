@@ -1,7 +1,8 @@
-// Public booking flow: browse the menu, find a slot, book it, pay a deposit,
-// then move or cancel it with the reference code.
+// Public booking flow: browse the menu, find a slot, book it and pay online
+// (in full or a 20% deposit), then move or cancel it with the reference code.
 
-const { STUDIOS } = require("../db/salon-data");
+const { studios, studioByKey, publicStudio, isStudio } = require("../services/locationService");
+const { businessSettings } = require("../services/settingsService");
 const {
   getBookingByRef,
   getDay,
@@ -17,6 +18,8 @@ const {
   slotsFor,
   sydneyNow,
   HOLDS_CHAIR,
+  toCents,
+  DEPOSIT_PERCENT,
 } = require("../utils/schedule");
 const {
   BookingError,
@@ -29,12 +32,12 @@ const {
   parseTreatmentList,
   placeBooking,
   qualifiedFor,
+  expireHold,
+  recordBookingRefund,
 } = require("../services/bookingService");
 const { notifyBooking } = require("../utils/bookingEmails");
-const { getStripe, stripeEnabled, toCents, siteUrl } = require("../utils/stripe");
+const { getStripe, stripeEnabled, siteUrl } = require("../utils/stripe");
 const pool = require("../config/db");
-
-const STUDIO_KEYS = STUDIOS.map((s) => s.k);
 
 function sendError(res, next, error) {
   if (error instanceof BookingError) {
@@ -71,46 +74,94 @@ function publicBooking(booking) {
     notes: "",
     status: booking.status,
     paid: booking.paid,
+    paymentOption: booking.paymentOption,
+    paymentStatus: booking.paymentStatus,
+    amountPaid: booking.amountPaid,
+    amountRefunded: booking.amountRefunded,
+    onlineAmount: booking.onlineAmount,
+    balanceDue: booking.balanceDue,
+    holdExpiresAt: booking.status === "awaiting_payment" ? booking.holdExpiresAt : null,
     channel: booking.channel,
     createdAt: booking.createdAt,
     items: booking.items,
   };
 }
 
+/** Which ways of paying guests are offered right now. */
+function paymentChoices() {
+  const s = businessSettings();
+  const online = stripeEnabled();
+  const choices = [];
+  if (online && s.allowFullPayment) choices.push("full");
+  if (online && s.allowDeposit) choices.push("deposit");
+  if (!online || s.allowPayInStore) choices.push("in_store");
+  return choices;
+}
+
 /** What the guest may still do online, given the studio's change policy. */
 function policyFor(booking) {
   const minutes = minutesUntil(booking.date, booking.time);
   const cutoff = changeCutoffHours();
-  const live = HOLDS_CHAIR.has(booking.status) && minutes > 0;
+  const settings = businessSettings();
+  const live = ["pending", "confirmed"].includes(booking.status) && minutes > 0;
+  const paidOnline = booking.amountPaid - booking.amountRefunded > 0;
+  const holdOpen =
+    booking.status === "awaiting_payment" &&
+    booking.holdExpiresAt &&
+    new Date(booking.holdExpiresAt).getTime() > Date.now();
 
   return {
     cutoffHours: cutoff,
+    refundWindowHours: settings.refundWindowHours,
+    lateCancelRefund: settings.lateCancelRefund,
     canReschedule: live && minutes >= cutoff * 60,
-    canCancel: live,
-    depositAtRisk: live && booking.paid && minutes < cutoff * 60,
+    canCancel: live || Boolean(holdOpen),
+    depositAtRisk:
+      live && paidOnline && minutes < settings.refundWindowHours * 60 && settings.lateCancelRefund !== "full",
     canPayDeposit:
-      live && !booking.paid && booking.deposit > 0 && booking.channel === "online" && stripeEnabled(),
+      live &&
+      booking.paymentStatus === "unpaid" &&
+      booking.deposit > 0 &&
+      booking.channel === "online" &&
+      stripeEnabled(),
+    canResumePayment: Boolean(holdOpen) && stripeEnabled(),
   };
 }
 
 async function getConfig(req, res, next) {
   try {
-    const [treatments, staff] = await Promise.all([
+    const [treatments, staff, cats] = await Promise.all([
       getTreatments({ activeOnly: true }),
       getStaff(),
+      pool.query(
+        `SELECT id, name, description, image_url, display_order FROM categories
+         WHERE kind = 'service' AND is_active = TRUE AND archived_at IS NULL
+         ORDER BY display_order, name`
+      ),
     ]);
 
-    // Categories are the menu's own labels, in menu order — no second list to
-    // keep in step when a treatment is added.
-    const categories = [];
+    // Only categories that have something bookable in them, in menu order.
+    const used = new Set(treatments.map((t) => t.categoryId));
+    const categoryRecords = cats.rows
+      .filter((c) => used.has(c.id))
+      .map((c) => ({
+        id: c.id,
+        name: c.name,
+        description: c.description,
+        imageUrl: c.image_url,
+      }));
+    const categories = categoryRecords.map((c) => c.name);
     treatments.forEach((t) => {
       if (!categories.includes(t.label)) categories.push(t.label);
     });
 
+    const settings = businessSettings();
+
     res.json({
-      studios: STUDIOS,
+      studios: studios().map(publicStudio),
       treatments,
       categories,
+      categoryRecords,
       // Enough for the client to show who is qualified before a date is picked.
       staff: staff.map((s) => ({
         id: s.id,
@@ -118,6 +169,7 @@ async function getConfig(req, res, next) {
         role: s.role,
         studio: s.studio,
         cats: s.cats,
+        categoryIds: s.categoryIds,
       })),
       policy: {
         today: sydneyNow().date,
@@ -125,7 +177,13 @@ async function getConfig(req, res, next) {
         maxDaysAhead: maxDaysAhead(),
         cutoffHours: changeCutoffHours(),
         maxTreatments: MAX_TREATMENTS,
-        onlineDeposits: stripeEnabled(),
+        onlineDeposits: stripeEnabled() && settings.allowDeposit,
+        onlinePayments: stripeEnabled(),
+        paymentOptions: paymentChoices(),
+        depositPercent: DEPOSIT_PERCENT,
+        holdMinutes: settings.bookingHoldMinutes,
+        refundWindowHours: settings.refundWindowHours,
+        lateCancelRefund: settings.lateCancelRefund,
       },
     });
   } catch (error) {
@@ -145,14 +203,15 @@ async function getSlots(req, res, next) {
   try {
     const { studio, date, staff: staffId } = req.query;
 
-    if (!STUDIO_KEYS.includes(studio)) {
+    if (!isStudio(studio)) {
       throw new BookingError(400, "Choose a studio");
     }
     checkSlotDate(date);
 
     const treatments = await loadTreatments(
       parseTreatmentList(req.query.treatments || req.query.treatment),
-      pool
+      pool,
+      { studio }
     );
     const dur = treatments.reduce((n, t) => n + t.dur, 0);
 
@@ -184,6 +243,68 @@ async function getSlots(req, res, next) {
   }
 }
 
+/**
+ * A Stripe Checkout Session for a booking's online payment. The amount is the
+ * stored online_amount (or the deposit for an older booking), computed on
+ * the server from database prices.
+ */
+async function createBookingCheckout(booking, { kind, amountCents, expiresMinutes }) {
+  const stripe = getStripe();
+  const studio = studioByKey(booking.studio);
+  const base = siteUrl();
+  const label =
+    kind === "full"
+      ? "Appointment payment"
+      : `${DEPOSIT_PERCENT}% booking deposit`;
+
+  // Stripe requires 30 minutes to 24 hours. A shorter hold is enforced by the
+  // background job, which closes the session when the hold runs out.
+  const minutes = Math.min(24 * 60, Math.max(30, Number(expiresMinutes) || 30));
+
+  const session = await stripe.checkout.sessions.create(
+    {
+      mode: "payment",
+      currency: "aud",
+      customer_email: booking.email || undefined,
+      client_reference_id: booking.ref,
+      line_items: [
+        {
+          quantity: 1,
+          price_data: {
+            currency: "aud",
+            unit_amount: amountCents,
+            product_data: {
+              name: `${label} · ${booking.ref}`,
+              description: `${booking.items.map((i) => i.title).join(", ")} at ${
+                studio ? studio.short : "Brow Beauty Hub"
+              } on ${booking.date} ${booking.time}`.slice(0, 500),
+            },
+          },
+        },
+      ],
+      metadata: { kind: "booking_payment", bookingRef: booking.ref, option: kind },
+      payment_intent_data: {
+        description: `Brow Beauty Hub booking ${booking.ref}`,
+        metadata: { kind: "booking_payment", bookingRef: booking.ref, option: kind },
+      },
+      ...(process.env.STRIPE_PAYMENT_METHOD_CONFIGURATION
+        ? { payment_method_configuration: process.env.STRIPE_PAYMENT_METHOD_CONFIGURATION }
+        : {}),
+      expires_at: Math.floor(Date.now() / 1000) + minutes * 60,
+      success_url: `${base}/manage?ref=${encodeURIComponent(booking.ref)}&payment=success`,
+      cancel_url: `${base}/manage?ref=${encodeURIComponent(booking.ref)}&payment=cancelled`,
+    },
+    { idempotencyKey: `booking-${booking.ref}-${kind}-${amountCents}` }
+  );
+
+  await pool.query(`UPDATE bookings SET stripe_session_id = $2 WHERE ref = $1`, [
+    booking.ref,
+    session.id,
+  ]);
+
+  return session;
+}
+
 async function createBooking(req, res, next) {
   try {
     const body = req.body || {};
@@ -192,8 +313,17 @@ async function createBooking(req, res, next) {
       return res.status(400).json({ error: "Enter your mobile number" });
     }
 
-    // `paid` from the browser is ignored: a deposit only counts once Stripe
-    // confirms it through the webhook.
+    const choices = paymentChoices();
+    // Older clients did not send a payment option.
+    const paymentOption = body.paymentOption || (choices.includes("in_store") ? "in_store" : choices[0]);
+
+    if (!choices.includes(paymentOption)) {
+      return res.status(400).json({ error: "That payment option is not available" });
+    }
+
+    // Anything the browser says about payment (paid, amount, deposit) is
+    // ignored. The amount comes from the database and is only recorded once
+    // Stripe confirms it.
     const booking = await placeBooking({
       studio: body.studio,
       treatments: body.treatments || body.treatment,
@@ -207,11 +337,39 @@ async function createBooking(req, res, next) {
       status: "pending",
       channel: "online",
       requireEmail: true,
+      paymentOption,
     });
 
-    notifyBooking("received", booking);
+    if (paymentOption === "in_store") {
+      notifyBooking("received", booking);
+      return res.status(201).json({ ...publicBooking(booking), policy: policyFor(booking) });
+    }
 
-    res.status(201).json({ ...publicBooking(booking), policy: policyFor(booking) });
+    let session;
+    try {
+      session = await createBookingCheckout(booking, {
+        kind: paymentOption,
+        amountCents: toCents(booking.onlineAmount),
+        expiresMinutes: businessSettings().bookingHoldMinutes,
+      });
+    } catch (stripeError) {
+      console.error("Booking checkout could not be created:", stripeError.message);
+      await pool.query(
+        `UPDATE bookings SET status = 'expired', hold_expires_at = NULL, updated_at = NOW(),
+                cancel_reason = 'Payment page could not be opened'
+         WHERE ref = $1 AND status = 'awaiting_payment'`,
+        [booking.ref]
+      );
+      return res.status(502).json({
+        error: "We could not open the payment page, so the time was not held. Please try again.",
+      });
+    }
+
+    res.status(201).json({
+      ...publicBooking(booking),
+      policy: policyFor(booking),
+      checkoutUrl: session.url,
+    });
   } catch (error) {
     sendError(res, next, error);
   }
@@ -224,18 +382,44 @@ async function findByRef(ref) {
   return booking ? withItems(booking) : null;
 }
 
+/**
+ * If the guest is back from Stripe before the webhook arrived, ask Stripe
+ * directly. Stripe's answer, fetched by the server with the secret key, is as
+ * trustworthy as the signed webhook; the browser's word is never used.
+ */
+async function syncFromStripe(booking) {
+  const stripe = getStripe();
+  if (!stripe || !booking.stripeSessionId) return booking;
+  if (!["awaiting_payment", "expired", "pending"].includes(booking.status)) return booking;
+  if (booking.paymentStatus !== "unpaid") return booking;
+
+  try {
+    const session = await stripe.checkout.sessions.retrieve(booking.stripeSessionId);
+    if (session.payment_status === "paid") {
+      const { handleBookingSession } = require("./orderController");
+      await handleBookingSession(session);
+      return findByRef(booking.ref);
+    }
+  } catch (error) {
+    console.warn("Booking payment check failed:", error.message);
+  }
+  return booking;
+}
+
 async function lookupBooking(req, res, next) {
   try {
-    const booking = await findByRef(req.params.ref);
+    let booking = await findByRef(req.params.ref);
 
     if (!booking) {
       return res.status(404).json({ error: "No booking found for that code" });
     }
 
+    if (req.query.check === "1") booking = await syncFromStripe(booking);
+
     const [treatments, staff] = await Promise.all([getTreatments(), getStaff({ includeInactive: true })]);
 
     const therapist = staff.find((s) => s.id === booking.staffId) || null;
-    const studio = STUDIOS.find((s) => s.k === booking.studio) || null;
+    const studio = publicStudio(studioByKey(booking.studio));
 
     res.json({
       booking: publicBooking(booking),
@@ -303,6 +487,34 @@ async function moveBooking(req, res, next) {
   }
 }
 
+/** Refunds part or all of a booking's online payment through Stripe. */
+async function refundBookingPayment(booking, refundCents, reason) {
+  const stripe = getStripe();
+  if (!stripe || refundCents <= 0 || !booking.stripePaymentIntent) return null;
+
+  const already = toCents(booking.amountRefunded);
+  const refund = await stripe.refunds.create(
+    {
+      payment_intent: booking.stripePaymentIntent,
+      amount: refundCents,
+      reason: "requested_by_customer",
+      metadata: { bookingRef: booking.ref, reason: String(reason).slice(0, 200) },
+    },
+    { idempotencyKey: `booking-refund-${booking.ref}-${already}-${refundCents}` }
+  );
+
+  if (refund.status === "failed" || refund.status === "canceled") {
+    throw new Error("Stripe could not process the refund");
+  }
+
+  return recordBookingRefund({
+    paymentIntent: booking.stripePaymentIntent,
+    ref: booking.ref,
+    refundedCents: already + refundCents,
+    reference: refund.id,
+  });
+}
+
 async function cancelBooking(req, res, next) {
   try {
     const code = String(req.params.ref || "").trim().toUpperCase();
@@ -310,26 +522,51 @@ async function cancelBooking(req, res, next) {
       return res.status(404).json({ error: "No active booking found for that code" });
     }
 
-    const { booking, depositForfeited } = await cancelAsGuest(code);
+    const result = await cancelAsGuest(code);
+    let booking = result.booking;
+    let refundError = null;
 
-    notifyBooking("cancelled", booking);
+    // Close an open payment page so it can no longer be paid.
+    if (result.wasAwaitingPayment && booking.stripeSessionId) {
+      await getStripe()?.checkout.sessions.expire(booking.stripeSessionId).catch(() => {});
+    }
 
-    res.json({ ...publicBooking(booking), depositForfeited, policy: policyFor(booking) });
+    if (result.refundCents > 0) {
+      try {
+        booking = (await refundBookingPayment(booking, result.refundCents, "Guest cancelled")) || booking;
+      } catch (error) {
+        refundError = error.message;
+        console.error(`Refund for ${booking.ref} failed:`, error.message);
+      }
+    }
+
+    if (!result.wasAwaitingPayment) {
+      notifyBooking("cancelled", booking, {
+        refundCents: refundError ? 0 : result.refundCents,
+        forfeitedCents: result.forfeitedCents,
+      });
+    }
+
+    res.json({
+      ...publicBooking(booking),
+      depositForfeited: result.depositForfeited,
+      refunded: refundError ? 0 : result.refundCents / 100,
+      refundPending: Boolean(refundError),
+      policy: policyFor(booking),
+    });
   } catch (error) {
     sendError(res, next, error);
   }
 }
 
 /**
- * Starts a Stripe Checkout for the booking's deposit. The booking is only
- * marked paid when the signed webhook arrives (see orderController).
+ * Pay online for an existing booking: resume an open reservation's payment
+ * page, or pay a deposit on a booking made to pay in studio.
  */
 async function startDepositCheckout(req, res, next) {
   try {
-    const stripe = getStripe();
-
-    if (!stripe) {
-      return res.status(503).json({ error: "Online deposits are not available. Pay in studio." });
+    if (!getStripe()) {
+      return res.status(503).json({ error: "Online payments are not available. Pay in studio." });
     }
 
     const booking = await findByRef(req.params.ref);
@@ -338,45 +575,28 @@ async function startDepositCheckout(req, res, next) {
       return res.status(404).json({ error: "No booking found for that code" });
     }
 
-    if (!policyFor(booking).canPayDeposit) {
+    const policy = policyFor(booking);
+
+    if (policy.canResumePayment) {
+      const stripe = getStripe();
+      try {
+        const session = await stripe.checkout.sessions.retrieve(booking.stripeSessionId);
+        if (session.status === "open" && session.url) return res.json({ url: session.url });
+      } catch (error) {
+        console.warn("Could not reopen the booking checkout:", error.message);
+      }
+      return res.status(409).json({ error: "That payment page has closed. Please book again." });
+    }
+
+    if (!policy.canPayDeposit) {
       return res.status(409).json({ error: "This booking does not need a deposit payment" });
     }
 
-    const studio = STUDIOS.find((s) => s.k === booking.studio);
-    const base = siteUrl();
-
-    const session = await stripe.checkout.sessions.create({
-      mode: "payment",
-      currency: "aud",
-      customer_email: booking.email || undefined,
-      client_reference_id: booking.ref,
-      line_items: [
-        {
-          quantity: 1,
-          price_data: {
-            currency: "aud",
-            unit_amount: toCents(booking.deposit),
-            product_data: {
-              name: `Booking deposit ${booking.ref}`,
-              description: `${booking.items.map((i) => i.title).join(", ")} at ${
-                studio ? studio.short : "Brow Beauty Hub"
-              }`,
-            },
-          },
-        },
-      ],
-      metadata: { kind: "booking_deposit", bookingRef: booking.ref },
-      payment_intent_data: { metadata: { kind: "booking_deposit", bookingRef: booking.ref } },
-      // Checkout links expire; 30 minutes is Stripe's minimum.
-      expires_at: Math.floor(Date.now() / 1000) + 30 * 60,
-      success_url: `${base}/manage?ref=${encodeURIComponent(booking.ref)}&deposit=success`,
-      cancel_url: `${base}/manage?ref=${encodeURIComponent(booking.ref)}&deposit=cancelled`,
+    const session = await createBookingCheckout(booking, {
+      kind: "deposit",
+      amountCents: toCents(booking.deposit),
+      expiresMinutes: 30,
     });
-
-    await pool.query(`UPDATE bookings SET stripe_session_id = $2 WHERE ref = $1`, [
-      booking.ref,
-      session.id,
-    ]);
 
     res.json({ url: session.url });
   } catch (error) {
@@ -393,6 +613,9 @@ module.exports = {
   moveBooking,
   cancelBooking,
   startDepositCheckout,
+  refundBookingPayment,
+  expireHold,
   maskPhone,
   maskEmail,
+  HOLDS_CHAIR,
 };
