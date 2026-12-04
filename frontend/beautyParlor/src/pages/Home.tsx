@@ -5,14 +5,14 @@ import { Link } from "react-router-dom";
 import { getFeaturedReviews } from "../api/reviewApi";
 import { getHomepageStats } from "../api/homepageApi";
 import { getBookingConfig } from "../api/bookingApi";
-import { getShopProducts } from "../api/shopApi";
+import { getCheckoutConfig, getShopProducts } from "../api/shopApi";
 
 import type { Review } from "../types/review";
 import type { HomepageStat } from "../types/homepage";
 import type { Treatment } from "../api/bookingApi";
 import type { ShopProduct } from "../types/shop";
 
-import { FALLBACK_PRODUCT_IMAGE, fmtPrice } from "../data/shopProducts";
+import { FALLBACK_PRODUCT_IMAGE, defaultVariant, fmtPrice, groupVariants } from "../data/shopProducts";
 import { useLocations, useSection } from "../lib/siteContent";
 import type { SiteSections } from "../lib/siteContent";
 import { useSeo } from "../lib/seo";
@@ -88,6 +88,7 @@ function Home() {
   const [stats, setStats] = useState<HeroStat[]>(STATS_FALLBACK);
   const [services, setServices] = useState<Treatment[]>([]);
   const [products, setProducts] = useState<ShopProduct[]>([]);
+  const [checkoutOn, setCheckoutOn] = useState(false);
   const [reviews, setReviews] = useState<Review[]>([]);
 
   const video = useRef<HTMLVideoElement>(null);
@@ -109,6 +110,10 @@ function Home() {
       .then(setProducts)
       .catch(() => {});
 
+    getCheckoutConfig()
+      .then((config) => setCheckoutOn(Boolean(config?.enabled)))
+      .catch(() => {});
+
     getFeaturedReviews()
       .then(setReviews)
       .catch(() => {});
@@ -127,7 +132,11 @@ function Home() {
 
   const featured = pickFeatured(services, (home.services.featured as string[]).filter(Boolean));
   const offers = home.offers.items as OfferItem[];
-  const preview = products.slice(0, 4);
+  // Grouped and priced the way /shop does, so a card here never quotes a size
+  // or price the shop does not lead with.
+  const preview = groupVariants(products, checkoutOn)
+    .slice(0, 4)
+    .map((group) => defaultVariant(group, checkoutOn));
   const quotes = reviews.slice(0, 4);
   const hero = home.hero;
 

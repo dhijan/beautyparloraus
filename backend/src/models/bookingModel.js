@@ -2,7 +2,7 @@
 // both the public flow and the admin console read the same shapes.
 
 const pool = require("../config/db");
-const { fromSqlDate, fromSqlTime } = require("../utils/schedule");
+const { applyShifts, fromSqlDate, fromSqlTime } = require("../utils/schedule");
 
 function formatTreatment(row) {
   return {
@@ -174,7 +174,34 @@ async function getTreatment(number, db = pool) {
   return result.rows[0] ? formatTreatment(result.rows[0]) : null;
 }
 
-async function getStaff({ studio, includeInactive = false } = {}, db = pool) {
+function formatShift(row) {
+  return {
+    id: row.id,
+    staffId: row.staff_id,
+    date: fromSqlDate(row.shift_date),
+    studio: row.studio,
+    from: fromSqlTime(row.from_time),
+    to: fromSqlTime(row.to_time),
+  };
+}
+
+/**
+ * The roster. Pass `date` and any day assignment for that date replaces the
+ * therapist's home studio and weekly hours, so availability, the diary and
+ * every booking path see the cover without knowing the shift table exists.
+ * With a date the studio filter runs after the override, or a visiting
+ * therapist would be filtered out of the studio they are visiting.
+ */
+async function getStaff({ studio, includeInactive = false, date } = {}, db = pool) {
+  const scope = studio && studio !== "all" ? studio : null;
+  const staff = await loadStaff(date ? null : scope, includeInactive, db);
+  if (!date) return staff;
+
+  const shifts = await db.query(`SELECT * FROM staff_shifts WHERE shift_date = $1`, [date]);
+  return applyShifts(staff, shifts.rows.map(formatShift), date, scope);
+}
+
+async function loadStaff(studio, includeInactive, db) {
   const result = await db.query(
     `
     SELECT s.*,
@@ -186,7 +213,7 @@ async function getStaff({ studio, includeInactive = false } = {}, db = pool) {
       AND ($1::text IS NULL OR s.studio = $1)
     ORDER BY s.id ASC
     `,
-    [studio && studio !== "all" ? studio : null, includeInactive]
+    [studio, includeInactive]
   );
 
   return result.rows.map(formatStaff);
@@ -222,6 +249,7 @@ module.exports = {
   formatStaff,
   formatBooking,
   formatBlock,
+  formatShift,
   withItems,
   getTreatments,
   getTreatment,

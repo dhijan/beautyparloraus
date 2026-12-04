@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { FALLBACK_PRODUCT_IMAGE, fmtPrice } from "../data/shopProducts";
+import { FALLBACK_PRODUCT_IMAGE, defaultVariant, fmtPrice, groupVariants, isBuyable } from "../data/shopProducts";
+import type { ProductGroup } from "../data/shopProducts";
 import { cancelCheckout, getCategories, getCheckoutConfig, getShopProducts } from "../api/shopApi";
 import { useCart } from "../lib/cart";
 import { useSection } from "../lib/siteContent";
@@ -10,52 +11,6 @@ import SmartLink from "../components/SmartLink";
 import type { ShopCategoryRecord, ShopProduct } from "../types/shop";
 
 const PAGE_SIZE = 12;
-
-// With cart checkout on, anything with a price can be bought. Without it,
-// the shop falls back to each product's own Stripe Payment Link. Anything
-// else becomes an email enquiry.
-function isBuyable(product: ShopProduct, cartCheckout: boolean) {
-  const priced = product.currentPrice !== null && product.currentPrice > 0;
-  return priced && (cartCheckout || Boolean(product.paymentLink));
-}
-
-interface ProductGroup {
-  key: string;
-  name: string;
-  cat: string;
-  categoryName: string;
-  variants: ShopProduct[];
-  minPrice: number;
-  buyable: boolean;
-}
-
-/** Sizes and shades of one product are shown as one card. */
-function groupVariants(products: ShopProduct[], cartCheckout: boolean): ProductGroup[] {
-  const groups = new Map<string, ProductGroup>();
-
-  for (const product of products) {
-    const key = product.variantGroup || product.name;
-    const group = groups.get(key);
-    if (group) group.variants.push(product);
-    else
-      groups.set(key, {
-        key,
-        name: key,
-        cat: product.cat,
-        categoryName: product.categoryName,
-        variants: [product],
-        minPrice: 0,
-        buyable: false,
-      });
-  }
-
-  for (const group of groups.values()) {
-    group.minPrice = Math.min(...group.variants.map((v) => Number(v.currentPrice ?? Infinity)));
-    group.buyable = group.variants.some((v) => isBuyable(v, cartCheckout));
-  }
-
-  return [...groups.values()];
-}
 
 function Products() {
   const page = useSection("shopPage");
@@ -147,16 +102,10 @@ function Products() {
   const currentPage = Math.min(pageNo, pageCount);
   const visibleGroups = groups.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
 
-  // Default to the cheapest buyable variant in stock.
+  // The chosen size, else the one the home page also leads with.
   const selectedVariant = (group: ProductGroup) => {
     const picked = group.variants.find((v) => v.id === chosen[group.key]);
-    if (picked) return picked;
-
-    const buyable = group.variants
-      .filter((v) => isBuyable(v, checkoutOn))
-      .sort((a, b) => Number(b.inStock) - Number(a.inStock) || Number(a.currentPrice) - Number(b.currentPrice));
-
-    return buyable[0] || group.variants[0];
+    return picked || defaultVariant(group, checkoutOn);
   };
 
   const enquireHref = (product: ShopProduct) =>

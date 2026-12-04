@@ -57,3 +57,4 @@ tasks_of_session
 # --- Backups and runtime data (never commit customer data) ---------------
 backups/
 media/
+dump.sql

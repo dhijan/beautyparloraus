@@ -292,7 +292,7 @@ async function placeBooking(input) {
       throw new BookingError(400, "Online payment needs an amount of at least $0.50. Choose pay in studio.");
     }
 
-    const qualified = qualifiedFor(await getStaff({}, db), studio, treatments);
+    const qualified = qualifiedFor(await getStaff({ date: when.date }, db), studio, treatments);
 
     if (qualified.length === 0) {
       throw new BookingError(
@@ -456,7 +456,7 @@ async function changeBooking(ref, changes, policy = {}) {
         { allowInactive: true }
       );
 
-      const therapist = (await getStaff({}, db)).find((s) => s.id === nextStaff);
+      const therapist = (await getStaff({ date: nextDate }, db)).find((s) => s.id === nextStaff);
 
       if (!therapist || !qualifiedFor([therapist], before.studio, treatments).length) {
         throw new BookingError(
@@ -628,7 +628,7 @@ async function confirmOnlinePayment({ ref, sessionId, amountCents, currency, pay
       const treatments = await loadTreatments(withLines.items.map((i) => i.treatment), db, {
         allowInactive: true,
       });
-      const therapist = (await getStaff({ includeInactive: true }, db)).find(
+      const therapist = (await getStaff({ includeInactive: true, date: booking.date }, db)).find(
         (s) => s.id === booking.staffId
       );
       await lockStaff(db, [booking.staffId]);

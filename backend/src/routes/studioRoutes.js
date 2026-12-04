@@ -22,6 +22,8 @@ const {
   getAuditLog,
   createStaff,
   updateStaff,
+  setShift,
+  deleteShift,
   recordBookingPayment,
   refundBooking,
   listBookings,
@@ -72,6 +74,10 @@ router.post("/staff", managers, createStaff);
 router.patch("/staff/:id/details", managers, updateStaff);
 router.patch("/staff/:id", managers, updateStaffHours);
 router.patch("/staff/:id/skills", managers, updateStaffSkills);
+
+// One-off day assignments: who is at which studio on a given date.
+router.post("/shifts", managers, setShift);
+router.delete("/shifts/:id", managers, deleteShift);
 
 // The menu and its prices are shared by all four studios.
 router.get("/treatments", anyone, getMenu);

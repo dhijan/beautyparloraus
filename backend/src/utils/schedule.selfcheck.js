@@ -5,6 +5,7 @@
 const assert = require("node:assert/strict");
 
 const {
+  applyShifts,
   TIMES,
   depositFor,
   depositCentsFor,
@@ -219,4 +220,27 @@ console.log("schedule self-check passed");
   assert.equal(holdsChair({ status: "confirmed" }), true);
   assert.equal(holdsChair({ status: "expired" }), false);
   console.log("payment holds and exact deposits OK");
+}
+
+// A day assignment moves a therapist to another studio and hours for that date
+// only, and the studio filter runs after the move.
+{
+  const roster = [
+    { id: "s1", studio: "R", hours: { 2: ["9:30", "17:30"] } },
+    { id: "s2", studio: "R", hours: { 2: ["9:30", "17:30"] } },
+  ];
+  // 2026-12-08 is a Tuesday (weekday 2).
+  const shifts = [{ staffId: "s1", studio: "H2", from: "10:00", to: "14:00" }];
+
+  const hurstville = applyShifts(roster, shifts, "2026-12-08", "H2");
+  assert.deepEqual(hurstville.map((s) => s.id), ["s1"], "the visitor appears at the studio visited");
+  assert.deepEqual(hurstville[0].hours["2"], ["10:00", "14:00"], "the day's hours replace the usual ones");
+  assert.equal(hurstville[0].homeStudio, "R");
+
+  const roselands = applyShifts(roster, shifts, "2026-12-08", "R");
+  assert.deepEqual(roselands.map((s) => s.id), ["s2"], "and is gone from their home studio that day");
+
+  assert.equal(applyShifts(roster, [], "2026-12-08", "R").length, 2, "no shifts, no change");
+  assert.equal(roster[0].studio, "R", "the roster passed in is not mutated");
+  console.log("day assignments OK");
 }

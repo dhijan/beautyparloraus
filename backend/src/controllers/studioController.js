@@ -10,6 +10,7 @@ const { slugify } = require("../db/migrations/002_categories");
 const {
   formatBlock,
   formatBooking,
+  formatShift,
   formatStaff,
   formatTreatment,
   getBookingByRef,
@@ -23,6 +24,7 @@ const {
   TIMES,
   HOLDS_CHAIR,
   dParts,
+  holdsChair,
   isRealDate,
   normaliseTime,
   sydneyNow,
@@ -63,7 +65,7 @@ async function getDayView(req, res, next) {
     const studio = scopeFor(req);
 
     const [staff, day, pending] = await Promise.all([
-      getStaff({ studio }),
+      getStaff({ studio, date }),
       getDay(date),
       pool.query(
         `
@@ -429,10 +431,168 @@ async function addClientNote(req, res, next) {
 
 async function getRoster(req, res, next) {
   try {
+    const studio = scopeFor(req);
+
+    // Day assignments carry their own name: the panel exists to show who is
+    // coming *in* to a studio they do not normally work at, so the scoped staff
+    // list would not have them. Scoped to assignments touching this studio.
+    const shifts = await pool.query(
+      `
+      SELECT sh.*, s.name AS staff_name, s.studio AS home_studio
+      FROM staff_shifts sh
+      JOIN staff s ON s.id = sh.staff_id
+      WHERE sh.shift_date >= $1
+        AND ($2::text IS NULL OR sh.studio = $2 OR s.studio = $2)
+      ORDER BY sh.shift_date ASC, s.name ASC
+      `,
+      [sydneyNow().date, studio && studio !== "all" ? studio : null]
+    );
+
     res.json({
-      staff: await getStaff({ studio: scopeFor(req), includeInactive: req.query.all === "1" }),
+      staff: await getStaff({ studio, includeInactive: req.query.all === "1" }),
+      shifts: shifts.rows.map((row) => ({
+        ...formatShift(row),
+        staffName: row.staff_name,
+        homeStudio: row.home_studio,
+      })),
       hourOptions: SHIFT_HOURS,
     });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * Live appointments a therapist already has on `date` that would no longer fit
+ * if they worked `studio` from `from` to `to` that day.
+ */
+async function strandedBookings(db, staffId, date, studio, from, to) {
+  const day = await db.query(
+    `SELECT * FROM bookings WHERE staff_id = $1 AND booking_date = $2 ORDER BY booking_time`,
+    [staffId, date]
+  );
+
+  return day.rows
+    .map(formatBooking)
+    .filter((b) => holdsChair(b))
+    .filter(
+      (b) =>
+        b.studio !== studio ||
+        !from ||
+        t2m(b.time) < t2m(from) ||
+        t2m(b.time) + b.dur > t2m(to)
+    )
+    .map((b) => ({ ref: b.ref, date: b.date, time: b.time, name: b.name, studio: b.studio }));
+}
+
+function strandedError(res, stranded) {
+  return res.status(409).json({
+    error: `${stranded.length} appointment(s) that day would no longer fit. Move them first.`,
+    conflicts: stranded,
+  });
+}
+
+/** A one-off day: this therapist, this date, at this studio, these hours. */
+async function setShift(req, res, next) {
+  try {
+    const { staffId, date, studio } = req.body || {};
+    const from = normaliseTime(req.body?.from);
+    const to = normaliseTime(req.body?.to);
+
+    if (!staffId || !isRealDate(date)) {
+      return res.status(400).json({ error: "Pick a therapist and a date" });
+    }
+    if (date < sydneyNow().date) {
+      return res.status(400).json({ error: "That date has already passed" });
+    }
+    if (!isStudio(studio)) {
+      return res.status(400).json({ error: "Pick a studio for the day" });
+    }
+    if (!from || !to || !SHIFT_HOURS.includes(from) || !SHIFT_HOURS.includes(to) || t2m(from) >= t2m(to)) {
+      return res.status(400).json({ error: "The shift has to finish after it starts, on the half hour" });
+    }
+
+    const person = await pool.query(`SELECT * FROM staff WHERE id = $1 AND is_active = TRUE`, [staffId]);
+    if (person.rowCount === 0) {
+      return res.status(400).json({ error: "Unknown therapist" });
+    }
+
+    // A manager can send their own people out, or bring someone in.
+    const home = person.rows[0].studio;
+    if (!canAccessStudio(req, home) && !canAccessStudio(req, studio)) {
+      return res.status(403).json({ error: "That therapist and studio are both outside your studio" });
+    }
+
+    const stranded = await strandedBookings(pool, staffId, date, studio, from, to);
+    if (stranded.length) return strandedError(res, stranded);
+
+    // Re-assigning a day replaces it rather than stacking a second,
+    // contradictory shift on the same date.
+    const saved = await pool.query(
+      `
+      INSERT INTO staff_shifts (staff_id, shift_date, studio, from_time, to_time, created_by)
+      VALUES ($1, $2, $3, $4, $5, $6)
+      ON CONFLICT (staff_id, shift_date)
+      DO UPDATE SET studio = EXCLUDED.studio,
+                    from_time = EXCLUDED.from_time,
+                    to_time = EXCLUDED.to_time,
+                    created_by = EXCLUDED.created_by
+      RETURNING *
+      `,
+      [staffId, date, studio, from, to, actorOf(req)]
+    );
+    const shift = formatShift(saved.rows[0]);
+
+    await audit(req, {
+      action: "roster.shift",
+      entity: "staff",
+      entityId: staffId,
+      studio,
+      details: { date, from, to, homeStudio: home },
+    });
+
+    res.status(201).json({ ...shift, staffName: person.rows[0].name, homeStudio: home });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function deleteShift(req, res, next) {
+  try {
+    const found = await pool.query(
+      `SELECT sh.*, s.studio AS home_studio, s.hours FROM staff_shifts sh
+       JOIN staff s ON s.id = sh.staff_id WHERE sh.id = $1`,
+      [req.params.id]
+    );
+
+    if (found.rowCount === 0) {
+      return res.status(404).json({ error: "Unknown day assignment" });
+    }
+
+    const row = found.rows[0];
+    const shift = formatShift(row);
+
+    if (!canAccessStudio(req, row.home_studio) && !canAccessStudio(req, shift.studio)) {
+      return res.status(403).json({ error: "That assignment is outside your studio" });
+    }
+
+    // Clearing the day puts them back on their usual studio and hours, which
+    // must still hold whatever was booked against the assignment.
+    const usual = (row.hours || {})[String(dParts(shift.date).getDay())] || [];
+    const stranded = await strandedBookings(pool, shift.staffId, shift.date, row.home_studio, usual[0], usual[1]);
+    if (stranded.length) return strandedError(res, stranded);
+
+    await pool.query(`DELETE FROM staff_shifts WHERE id = $1`, [shift.id]);
+
+    await audit(req, {
+      action: "roster.shift.clear",
+      entity: "staff",
+      entityId: shift.staffId,
+      studio: shift.studio,
+      details: { date: shift.date },
+    });
+
+    res.status(204).end();
   } catch (error) {
     next(error);
   }
@@ -814,7 +974,7 @@ async function createBlock(req, res, next) {
     }
 
     if (staffId !== "all") {
-      const therapist = (await getStaff({ includeInactive: true })).find((s) => s.id === staffId);
+      const therapist = (await getStaff({ includeInactive: true, date })).find((s) => s.id === staffId);
       if (!therapist || (studio !== "all" && therapist.studio !== studio)) {
         return res.status(400).json({ error: "That therapist does not work at this studio" });
       }
@@ -838,7 +998,7 @@ async function createBlock(req, res, next) {
     );
     const block = formatBlock(inserted.rows[0]);
 
-    const [staff, day] = await Promise.all([getStaff({ includeInactive: true }), getDay(date)]);
+    const [staff, day] = await Promise.all([getStaff({ includeInactive: true, date }), getDay(date)]);
     const affected = day.bookings
       .filter((b) => HOLDS_CHAIR.has(b.status))
       .filter((b) => {
@@ -1356,6 +1516,8 @@ module.exports = {
   listBookings,
   createStaff,
   updateStaff,
+  setShift,
+  deleteShift,
   recordBookingPayment,
   refundBooking,
   getDayView,

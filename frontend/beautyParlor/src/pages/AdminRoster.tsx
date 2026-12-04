@@ -1,17 +1,20 @@
 import { useCallback, useEffect, useState } from "react";
 
 import {
+  deleteShift,
   getRoster,
   getStudioContext,
+  setShift,
   updateStaffHours,
   updateStaffSkills,
 } from "../api/studioApi";
 import { can, getAdminSession } from "../api/adminAuthApi";
-import type { RosterTherapist } from "../api/studioApi";
+import { ApiError } from "../api/http";
+import type { RosterTherapist, Shift } from "../api/studioApi";
 import type { Studio } from "../api/bookingApi";
 import StudioBar from "../components/admin/StudioBar";
 import { useStudioScope } from "../lib/studioScope";
-import { WD, t12, t2m, dLabel } from "../lib/booking";
+import { WD, t12, t2m, dLabel, nextDays, sydneyToday } from "../lib/booking";
 
 /** Monday first — how a roster is actually read. */
 const WEEK = [1, 2, 3, 4, 5, 6, 0];
@@ -37,11 +40,20 @@ function AdminRoster() {
   const canEdit = can(getAdminSession(), "rosterEdit");
   const [categories, setCategories] = useState<string[]>([]);
   const [skillsFor, setSkillsFor] = useState<string | null>(null);
+  const [shifts, setShifts] = useState<Shift[]>([]);
+  const [dayDraft, setDayDraft] = useState({
+    staffId: "",
+    date: sydneyToday(),
+    studio: "",
+    from: DEFAULT_SHIFT[0],
+    to: DEFAULT_SHIFT[1],
+  });
 
   const load = useCallback(async () => {
     try {
       const data = await getRoster(studio);
       setStaff(data.staff);
+      setShifts(data.shifts);
       setHourOptions(data.hourOptions);
       setError("");
     } catch (e) {
@@ -94,6 +106,44 @@ function AdminRoster() {
       await load();
     }
   }
+
+  /** A 409 lists the appointments that would no longer fit; show them. */
+  function showError(e: unknown, therapist: string) {
+    const items = e instanceof ApiError ? (e.data.conflicts as { ref: string; date: string; time: string; name: string }[]) : null;
+    setConflicts(items?.length ? { therapist, items } : null);
+    setError((e as Error).message);
+  }
+
+  async function assignDay() {
+    if (!dayDraft.staffId || !dayDraft.studio) {
+      setError("Pick a therapist and a studio for the day.");
+      return;
+    }
+    if (t2m(dayDraft.from) >= t2m(dayDraft.to)) {
+      setError("A shift has to finish after it starts.");
+      return;
+    }
+
+    try {
+      await setShift(dayDraft);
+      setConflicts(null);
+      await load();
+    } catch (e) {
+      showError(e, staff.find((s) => s.id === dayDraft.staffId)?.name || "This therapist");
+    }
+  }
+
+  async function clearDay(shift: Shift) {
+    try {
+      await deleteShift(shift.id);
+      setConflicts(null);
+      await load();
+    } catch (e) {
+      showError(e, shift.staffName);
+    }
+  }
+
+  const studioName = (key: string) => studios.find((x) => x.k === key)?.short || key;
 
   function toggleDay(s: RosterTherapist, day: number) {
     if (!canEdit) return;
@@ -264,6 +314,119 @@ function AdminRoster() {
             );
           })
         )}
+      </div>
+
+      <header className="studio-head" style={{ marginTop: 34 }}>
+        <div>
+          <div className="studio-eyebrow">Cover</div>
+          <h2>Day assignments</h2>
+        </div>
+
+        <span className="studio-muted">
+          Sends someone to another studio for one date. That day's studio and hours replace their usual ones
+          for booking and the diary.
+        </span>
+      </header>
+
+      <div className="studio-split narrow-left">
+        {canEdit && (
+          <div className="studio-card">
+            <span className="studio-eyebrow">Assign a day</span>
+
+            <div className="studio-field-stack">
+              <label className="studio-field">
+                <span>Therapist</span>
+                <select value={dayDraft.staffId} onChange={(e) => setDayDraft({ ...dayDraft, staffId: e.target.value })}>
+                  <option value="">Pick a therapist</option>
+                  {staff.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name} · {studioName(s.studio)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="studio-field">
+                <span>Date</span>
+                <select value={dayDraft.date} onChange={(e) => setDayDraft({ ...dayDraft, date: e.target.value })}>
+                  {nextDays(60).map((d) => (
+                    <option key={d} value={d}>
+                      {dLabel(d)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="studio-field">
+                <span>Studio that day</span>
+                <select value={dayDraft.studio} onChange={(e) => setDayDraft({ ...dayDraft, studio: e.target.value })}>
+                  <option value="">Pick a studio</option>
+                  {studios.map((s) => (
+                    <option key={s.k} value={s.k}>
+                      {s.short}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="studio-field">
+                <span>From</span>
+                <select value={dayDraft.from} onChange={(e) => setDayDraft({ ...dayDraft, from: e.target.value })}>
+                  {hourOptions.map((h) => (
+                    <option key={h} value={h}>
+                      {t12(h)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="studio-field">
+                <span>To</span>
+                <select value={dayDraft.to} onChange={(e) => setDayDraft({ ...dayDraft, to: e.target.value })}>
+                  {hourOptions.map((h) => (
+                    <option key={h} value={h}>
+                      {t12(h)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <button className="studio-btn full" onClick={assignDay}>
+                Assign the day
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="studio-stack">
+          {shifts.length === 0 ? (
+            <div className="studio-card studio-empty">
+              <h3>Nobody is covering elsewhere</h3>
+              <p>Everyone is on their usual studio and hours.</p>
+            </div>
+          ) : (
+            shifts.map((s) => (
+              <div className="studio-card studio-block-row" key={s.id}>
+                <span className="studio-mark">✳</span>
+
+                <div>
+                  <strong>
+                    {s.staffName} · {studioName(s.studio)}
+                  </strong>
+                  <div className="studio-eyebrow">
+                    {dLabel(s.date)} · {t12(s.from)}–{t12(s.to)} · usually {studioName(s.homeStudio)}
+                  </div>
+                </div>
+
+                {canEdit && (
+                  <button className="studio-btn ghost" onClick={() => clearDay(s)}>
+                    Clear
+                  </button>
+                )}
+              </div>
+            ))
+          )}
+        </div>
       </div>
     </div>
   );

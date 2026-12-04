@@ -215,7 +215,7 @@ async function getSlots(req, res, next) {
     );
     const dur = treatments.reduce((n, t) => n + t.dur, 0);
 
-    const [allStaff, day] = await Promise.all([getStaff(), getDay(date)]);
+    const [allStaff, day] = await Promise.all([getStaff({ date }), getDay(date)]);
     const qualified = qualifiedFor(allStaff, studio, treatments);
 
     const inPlay =
@@ -445,7 +445,7 @@ async function getMoveSlots(req, res, next) {
     const date = req.query.date ? String(req.query.date) : booking.date;
     checkSlotDate(date);
 
-    const [allStaff, day] = await Promise.all([getStaff(), getDay(date)]);
+    const [allStaff, day] = await Promise.all([getStaff({ date }), getDay(date)]);
     const therapist = allStaff.filter((s) => s.id === booking.staffId);
 
     res.json({

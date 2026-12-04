@@ -35,7 +35,7 @@ if (!/test/i.test(process.env.DB_NAME)) {
 const pool = require("../src/config/db");
 const { migrate } = require("../src/db/migrate");
 const app = require("../src/app");
-const { addDays, sydneyNow, dParts } = require("../src/utils/schedule");
+const { addDays, sydneyNow, dParts, t2m } = require("../src/utils/schedule");
 
 let base;
 const results = [];
@@ -1449,6 +1449,44 @@ async function main() {
     });
     assert.equal(svc.status, 201, JSON.stringify(svc.data));
     assert.equal(svc.data.label, "Threading");
+  });
+
+  await step("roster: a day assignment moves a therapist's bookable slots, and never strands a booking", async () => {
+    const { date: d } = workingDay(simran, 20);
+
+    const sent = await call("POST", "/api/studio/shifts", {
+      token: manager,
+      body: { staffId: "s1", date: d, studio: "H3", from: "10:00", to: "14:00" },
+    });
+    assert.equal(sent.status, 201, JSON.stringify(sent.data));
+
+    const hornsby = await openSlots("H3", d, [tint.number], "s1");
+    assert.ok(hornsby.length > 0, "bookable at the studio visited");
+    assert.ok(hornsby.every((t) => t2m(t) >= 600 && t2m(t) < 840), "only inside the day's hours");
+    assert.deepEqual(await openSlots("R", d, [tint.number], "s1"), [], "not at the home studio that day");
+
+    const roster = (await call("GET", "/api/studio/roster", { token: owner })).data;
+    assert.ok(roster.shifts.some((s) => s.id === sent.data.id && s.staffName === "Simran" && s.homeStudio === "R"));
+
+    const res = await book({ ...guest, studio: "H3", date: d, time: hornsby[0], treatments: [tint.number], paymentOption: "deposit" });
+    assert.equal(res.status, 201, JSON.stringify(res.data));
+    assert.equal(res.data.studio, "H3");
+
+    const clear = await call("DELETE", `/api/studio/shifts/${sent.data.id}`, { token: manager });
+    assert.equal(clear.status, 409, "clearing the day would strand the Hornsby booking");
+    assert.deepEqual(clear.data.conflicts.map((c) => c.ref), [res.data.ref]);
+
+    const moveBack = await call("POST", "/api/studio/shifts", {
+      token: manager,
+      body: { staffId: "s1", date: d, studio: "R", from: "10:00", to: "14:00" },
+    });
+    assert.equal(moveBack.status, 409, "re-assigning the day elsewhere is refused too");
+
+    const staffTry = await call("POST", "/api/studio/shifts", {
+      token: staffR,
+      body: { staffId: "s1", date: d, studio: "H3", from: "10:00", to: "14:00" },
+    });
+    assert.equal(staffTry.status, 403, "staff cannot assign days");
   });
 
   await step("audit log records who changed what", async () => {

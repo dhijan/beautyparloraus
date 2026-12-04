@@ -248,8 +248,28 @@ export function addClientNote(phone: string, body: string) {
   );
 }
 
+/** One therapist at a given studio and hours for a single date. */
+export interface Shift {
+  id: number;
+  staffId: string;
+  staffName: string;
+  homeStudio: string;
+  date: string;
+  studio: string;
+  from: string;
+  to: string;
+}
+
+export function setShift(body: { staffId: string; date: string; studio: string; from: string; to: string }) {
+  return request<Shift>("/shifts", post(body));
+}
+
+export function deleteShift(id: number) {
+  return request<void>(`/shifts/${id}`, { method: "DELETE" });
+}
+
 export function getRoster(studio: string) {
-  return request<{ staff: RosterTherapist[]; hourOptions: string[] }>(
+  return request<{ staff: RosterTherapist[]; shifts: Shift[]; hourOptions: string[] }>(
     `/roster?${scope(studio)}`
   );
 }

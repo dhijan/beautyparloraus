@@ -202,7 +202,32 @@ function makeRef() {
 /** Accepts BBH- followed by 5 (legacy) to 8 reference characters. */
 const REF_RE = /^BBH-[A-Z0-9]{5,8}$/;
 
+/**
+ * Folds one date's day assignments into the roster: a therapist covering
+ * elsewhere takes that studio and those hours for the day. `studio` filters
+ * afterwards, never before — a visitor belongs to the studio they are visiting,
+ * not the one on their staff record.
+ */
+function applyShifts(staff, shifts, date, studio = null) {
+  const weekday = String(dParts(date).getDay());
+  const byStaff = new Map(shifts.map((s) => [s.staffId, s]));
+
+  const covered = staff.map((s) => {
+    const shift = byStaff.get(s.id);
+    if (!shift) return s;
+    return {
+      ...s,
+      studio: shift.studio,
+      homeStudio: s.studio,
+      hours: { ...s.hours, [weekday]: [shift.from, shift.to] },
+    };
+  });
+
+  return studio && studio !== "all" ? covered.filter((s) => s.studio === studio) : covered;
+}
+
 module.exports = {
+  applyShifts,
   pad2,
   t2m,
   m2t,
